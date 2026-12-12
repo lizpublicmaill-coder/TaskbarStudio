@@ -1,0 +1,1431 @@
+//! Resident helper: one small Win32 process (no GPU, no UI toolkit) that runs the dock,
+#![allow(clippy::too_many_arguments)]
+//! themes the frames of other apps' windows and keeps the taskbar effects applied.
+//! Everything is undone when it exits; `--restore` also works if it ever dies.
+
+use crate::platform::{self, Backup, wide};
+use crate::settings::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetSystemTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, keybd_event};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_THEME: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_BAR: u32 = WM_APP + 3;
+const TICK_MS: u32 = 500;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+static MSG_WND: AtomicIsize = AtomicIsize::new(0);
+thread_local! {
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the engine unless it is already borrowed (re-entrant window messages).
+fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
+    ENGINE.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// 32-bit premultiplied-alpha bitmap that we draw into ourselves, then copy to the window.
+struct Canvas {
+    w: i32,
+    h: i32,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+}
+
+impl Canvas {
+    fn new(w: i32, h: i32) -> Option<Self> {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut(), screen);
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp);
+            Some(Self { w, h, dc, bmp, old, bits: bits.cast() })
+        }
+    }
+
+    fn px(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
+    }
+
+    fn clear(&mut self) {
+        self.px().fill(0);
+    }
+
+    /// Source-over a straight-alpha colour onto one pixel.
+    fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], a: u32) {
+        if a == 0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let w = self.w;
+        let p = &mut self.px()[(y * w + x) as usize];
+        let [r, g, b] = rgb.map(u32::from);
+        *p = over(*p, a, r * a / 255, g * a / 255, b * a / 255);
+    }
+
+    fn rrect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, rgb: [u8; 3], alpha: u32) {
+        let (cx, cy, hw, hh) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0, w as f32 / 2.0, h as f32 / 2.0);
+        for py in y.max(0)..(y + h).min(self.h) {
+            for px in x.max(0)..(x + w).min(self.w) {
+                let c = coverage(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hw, hh, r);
+                self.blend(px, py, rgb, (c * alpha as f32) as u32);
+            }
+        }
+    }
+
+    fn ring(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, sw: f32, rgb: [u8; 3], alpha: u32) {
+        let (cx, cy, hw, hh) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0, w as f32 / 2.0, h as f32 / 2.0);
+        for py in y.max(0)..(y + h).min(self.h) {
+            for px in x.max(0)..(x + w).min(self.w) {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let outer = coverage(fx, fy, cx, cy, hw, hh, r);
+                let inner = coverage(fx, fy, cx, cy, hw - sw, hh - sw, (r - sw).max(0.0));
+                self.blend(px, py, rgb, ((outer - inner).max(0.0) * alpha as f32) as u32);
+            }
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Premultiplied source-over for packed ARGB.
+fn over(dst: u32, sa: u32, sr: u32, sg: u32, sb: u32) -> u32 {
+    let inv = 255 - sa;
+    let a = sa + (dst >> 24) * inv / 255;
+    let r = sr + ((dst >> 16) & 255) * inv / 255;
+    let g = sg + ((dst >> 8) & 255) * inv / 255;
+    let b = sb + (dst & 255) * inv / 255;
+    (a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+}
+
+/// Anti-aliased coverage of a rounded rectangle at a pixel centre.
+fn coverage(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let r = r.min(hw).min(hh).max(0.0);
+    let (qx, qy) = ((x - cx).abs() - (hw - r), (y - cy).abs() - (hh - r));
+    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+fn text_w(scratch: &Canvas, font: HFONT, s: &str) -> i32 {
+    unsafe {
+        let old = SelectObject(scratch.dc, font);
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut size = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(scratch.dc, w.as_ptr(), w.len() as i32, &mut size);
+        SelectObject(scratch.dc, old);
+        size.cx
+    }
+}
+
+/// GDI draws white-on-black into a scratch bitmap; that brightness becomes our alpha, so text
+/// stays correct on a see-through window.
+fn draw_text(dst: &mut Canvas, scratch: &mut Canvas, font: HFONT, s: &str, x: i32, y: i32, rgb: [u8; 3], alpha: u32) {
+    if s.is_empty() {
+        return;
+    }
+    scratch.clear();
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut size = SIZE { cx: 0, cy: 0 };
+    unsafe {
+        let old = SelectObject(scratch.dc, font);
+        SetBkMode(scratch.dc, TRANSPARENT as i32);
+        SetTextColor(scratch.dc, 0x00FF_FFFF);
+        GetTextExtentPoint32W(scratch.dc, w.as_ptr(), w.len() as i32, &mut size);
+        TextOutW(scratch.dc, 0, 0, w.as_ptr(), w.len() as i32);
+        SelectObject(scratch.dc, old);
+    }
+    let (tw, th) = (size.cx.min(scratch.w), size.cy.min(scratch.h));
+    let sw = scratch.w;
+    for iy in 0..th {
+        for ix in 0..tw {
+            let cov = scratch.px()[(iy * sw + ix) as usize] & 0xFF;
+            dst.blend(x + ix, y + iy, rgb, cov * alpha / 255);
+        }
+    }
+}
+
+struct Icon {
+    w: i32,
+    h: i32,
+    /// Premultiplied ARGB.
+    px: Vec<u32>,
+}
+
+/// Read an HICON's pixels into memory so the handle does not have to be kept.
+fn decode_icon(icon: HICON) -> Option<Icon> {
+    unsafe {
+        let mut info: ICONINFO = zeroed();
+        if GetIconInfo(icon, &mut info) == 0 {
+            return None;
+        }
+        let result = (|| {
+            if info.hbmColor.is_null() {
+                return None;
+            }
+            let mut bm: BITMAP = zeroed();
+            if GetObjectW(info.hbmColor, size_of::<BITMAP>() as i32, (&mut bm as *mut BITMAP).cast()) == 0 {
+                return None;
+            }
+            let (w, h) = (bm.bmWidth, bm.bmHeight);
+            if w <= 0 || h <= 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let n = (w * h) as usize;
+            let mut color = vec![0u32; n];
+            let screen = GetDC(null_mut());
+            let got = GetDIBits(screen, info.hbmColor, 0, h as u32, color.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
+            let mut mask = vec![0u32; n];
+            let have_mask = !info.hbmMask.is_null()
+                && GetDIBits(screen, info.hbmMask, 0, h as u32, mask.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS) != 0;
+            ReleaseDC(null_mut(), screen);
+            if got == 0 {
+                return None;
+            }
+            let has_alpha = color.iter().any(|p| p >> 24 != 0);
+            let px = color
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let a = if has_alpha {
+                        p >> 24
+                    } else if have_mask && mask[i] & 0xFF_FFFF != 0 {
+                        0
+                    } else {
+                        255
+                    };
+                    let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+                    if has_alpha { (a << 24) | (r << 16) | (g << 8) | b } else { (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255) }
+                })
+                .collect();
+            Some(Icon { w, h, px })
+        })();
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        result
+    }
+}
+
+fn draw_icon(dst: &mut Canvas, ic: &Icon, x: i32, y: i32, size: i32, alpha: u32) {
+    let (sx, sy) = (ic.w as f32 / size as f32, ic.h as f32 / size as f32);
+    let at = |ix: i32, iy: i32| ic.px[(iy.clamp(0, ic.h - 1) * ic.w + ix.clamp(0, ic.w - 1)) as usize];
+    for dy in 0..size {
+        for dx in 0..size {
+            let (fx, fy) = ((dx as f32 + 0.5) * sx - 0.5, (dy as f32 + 0.5) * sy - 0.5);
+            let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let mut ch = [0f32; 4];
+            for (ox, oy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                let p = at(x0 + ox, y0 + oy);
+                for (k, shift) in [24, 16, 8, 0].into_iter().enumerate() {
+                    ch[k] += ((p >> shift) & 255) as f32 * wgt;
+                }
+            }
+            let [a, r, g, b] = ch.map(|v| (v * alpha as f32 / 255.0) as u32);
+            if a == 0 || x + dx < 0 || y + dy < 0 || x + dx >= dst.w || y + dy >= dst.h {
+                continue;
+            }
+            let w = dst.w;
+            let p = &mut dst.px()[((y + dy) * w + x + dx) as usize];
+            *p = over(*p, a, r, g, b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dock model
+
+#[derive(Clone)]
+struct Item {
+    key: String,
+    exe: String,
+    hwnds: Vec<HWND>,
+    pinned: bool,
+    active: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Start,
+    App(usize),
+}
+
+#[derive(Default)]
+struct Orig {
+    dark: Option<u32>,
+    backdrop: bool,
+    colors: bool,
+    corner: bool,
+}
+
+struct Engine {
+    msg: HWND,
+    stop: HANDLE,
+    stamp: Option<std::time::SystemTime>,
+    effects: Effects,
+    dock_cfg: Dock,
+    theme: WinTheme,
+    flags: Backup,
+    ticks: u32,
+    hooks: Vec<HWINEVENTHOOK>,
+    // dock
+    dock: HWND,
+    canvas: Option<Canvas>,
+    scratch: Option<Canvas>,
+    fonts: Option<(HFONT, HFONT, u32)>,
+    geom: Option<(i32, i32, i32, i32, i32)>,
+    items: Vec<Item>,
+    order: Vec<String>,
+    icons: HashMap<String, Option<Icon>>,
+    hits: Vec<([i32; 4], Hit)>,
+    hover: Option<Hit>,
+    tracking: bool,
+    blocks: Vec<(String, String)>,
+    sig: String,
+    dirty: bool,
+    cpu: (u64, u64),
+    cpu_pct: u32,
+    held: bool,
+    hidden: bool,
+    shown: bool,
+    bar_registered: bool,
+    bar_sig: (i32, i32, i32, i32, bool),
+    // window theming
+    themed: HashMap<isize, Orig>,
+    pids: HashMap<u32, String>,
+}
+
+impl Engine {
+    fn new(msg: HWND, stop: HANDLE) -> Self {
+        Self {
+            msg,
+            stop,
+            stamp: None,
+            effects: Effects::default(),
+            dock_cfg: Dock::default(),
+            theme: WinTheme::default(),
+            flags: platform::load_flags(),
+            ticks: 0,
+            hooks: Vec::new(),
+            dock: null_mut(),
+            canvas: None,
+            scratch: None,
+            fonts: None,
+            geom: None,
+            items: Vec::new(),
+            order: Vec::new(),
+            icons: HashMap::new(),
+            hits: Vec::new(),
+            hover: None,
+            tracking: false,
+            blocks: Vec::new(),
+            sig: String::new(),
+            dirty: true,
+            cpu: (0, 0),
+            cpu_pct: 0,
+            held: false,
+            hidden: false,
+            shown: true,
+            bar_registered: false,
+            bar_sig: (0, 0, 0, 0, false),
+            themed: HashMap::new(),
+            pids: HashMap::new(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.effects.active() || self.dock_cfg.enabled || self.theme.active()
+    }
+
+    // ------------------------------------------------------- configuration
+
+    fn reload(&mut self, force: bool) {
+        let stamp = std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
+        if !force && stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        let cfg = Config::load();
+        self.flags = platform::load_flags();
+        self.effects = cfg.applied.unwrap_or_default();
+        let theme = cfg.applied_theme.unwrap_or_default();
+        if theme != self.theme {
+            self.revert_themes();
+            self.theme = theme;
+            self.theme_pass();
+        }
+        let dock = cfg.applied_dock.unwrap_or_default();
+        if dock != self.dock_cfg {
+            let was = self.dock_cfg.enabled;
+            self.dock_cfg = dock;
+            self.geom = None;
+            self.dirty = true;
+            if self.dock_cfg.enabled {
+                self.create_dock();
+                self.apply_look();
+            } else if was {
+                self.destroy_dock();
+            }
+        }
+        if !self.active() {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        unsafe {
+            if WaitForSingleObject(self.stop, 0) == WAIT_OBJECT_0 {
+                PostQuitMessage(0);
+                return;
+            }
+        }
+        self.reload(false);
+        platform::tick_effects(&self.effects, &mut self.flags);
+        if self.dock_cfg.enabled && !self.dock.is_null() {
+            self.hold_taskbar();
+            self.refresh();
+            self.fullscreen_check();
+        }
+        if self.theme.active() && self.ticks.is_multiple_of(6) {
+            self.theme_pass();
+        }
+        if self.ticks % 20 == 1 {
+            self.tray(NIM_MODIFY);
+        }
+    }
+
+    fn on_explorer_restart(&mut self) {
+        self.tray(NIM_ADD);
+        self.bar_registered = false;
+        self.geom = None;
+        self.dirty = true;
+    }
+
+    // --------------------------------------------------- Windows taskbar
+
+    fn hold_taskbar(&mut self) {
+        if !self.held {
+            platform::with_backup(|b| {
+                b.auto_hide.get_or_insert_with(platform::auto_hide);
+            });
+            self.held = true;
+        }
+        if !platform::auto_hide() {
+            platform::set_auto_hide(true);
+        }
+        if self.dock_cfg.taskbar == TaskbarMode::Hide {
+            platform::hide_taskbars();
+            if !self.hidden {
+                platform::with_backup(|b| b.hid = true);
+                self.hidden = true;
+            }
+        } else if self.hidden {
+            platform::release_taskbar_visibility();
+            platform::with_backup(|b| b.hid = false);
+            self.hidden = false;
+        }
+    }
+
+    fn release_taskbar(&mut self) {
+        if self.held {
+            platform::release_taskbar();
+            self.held = false;
+            self.hidden = false;
+        }
+    }
+
+    // ------------------------------------------------------------- dock
+
+    fn create_dock(&mut self) {
+        if !self.dock.is_null() {
+            return;
+        }
+        unsafe {
+            self.dock = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("TaskbarStudioDock").as_ptr(),
+                wide("Taskbar Studio dock").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if self.dock.is_null() {
+                return;
+            }
+        }
+        self.apply_look();
+        self.shown = true;
+        self.dirty = true;
+    }
+
+    fn apply_look(&self) {
+        if !self.dock.is_null() {
+            let look = self.dock_cfg.look();
+            platform::set_accent(self.dock, look.material, look.abgr());
+        }
+    }
+
+    fn destroy_dock(&mut self) {
+        unsafe {
+            if self.bar_registered {
+                let mut abd = self.appbar_data();
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+                self.bar_registered = false;
+            }
+            if !self.dock.is_null() {
+                DestroyWindow(self.dock);
+                self.dock = null_mut();
+            }
+        }
+        self.canvas = None;
+        self.geom = None;
+        self.hits.clear();
+        self.release_taskbar();
+    }
+
+    fn appbar_data(&self) -> APPBARDATA {
+        let mut abd: APPBARDATA = unsafe { zeroed() };
+        abd.cbSize = size_of::<APPBARDATA>() as u32;
+        abd.hWnd = self.dock;
+        abd.uCallbackMessage = WM_BAR;
+        abd
+    }
+
+    /// Reserve screen space so maximised windows stop at the dock.
+    fn reserve_space(&mut self, mon: RECT, thickness: i32) {
+        let want = (mon.left, mon.top, mon.right, thickness, self.dock_cfg.reserve);
+        if want == self.bar_sig {
+            return;
+        }
+        self.bar_sig = want;
+        unsafe {
+            if !self.dock_cfg.reserve {
+                if self.bar_registered {
+                    let mut abd = self.appbar_data();
+                    SHAppBarMessage(ABM_REMOVE, &mut abd);
+                    self.bar_registered = false;
+                }
+                return;
+            }
+            let mut abd = self.appbar_data();
+            if !self.bar_registered {
+                SHAppBarMessage(ABM_NEW, &mut abd);
+                self.bar_registered = true;
+            }
+            let top = self.dock_cfg.edge == Edge::Top;
+            abd.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
+            abd.rc = mon;
+            if top {
+                abd.rc.bottom = mon.top + thickness;
+            } else {
+                abd.rc.top = mon.bottom - thickness;
+            }
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if top {
+                abd.rc.bottom = abd.rc.top + thickness;
+            } else {
+                abd.rc.top = abd.rc.bottom - thickness;
+            }
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+
+    fn fullscreen_check(&mut self) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let mut cover = false;
+            if !fg.is_null() && fg != self.dock {
+                let mut class = [0u16; 64];
+                let n = GetClassNameW(fg, class.as_mut_ptr(), 64) as usize;
+                let class = String::from_utf16_lossy(&class[..n]);
+                let shell = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str());
+                let mut r: RECT = zeroed();
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                GetWindowRect(fg, &mut r);
+                let caption = GetWindowLongPtrW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
+                if !shell && !caption && GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                    let m = mi.rcMonitor;
+                    cover = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+                }
+            }
+            if cover == self.shown {
+                self.shown = !cover;
+                ShowWindow(self.dock, if cover { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+    }
+
+    // --------------------------------------------------------- model
+
+    fn refresh(&mut self) {
+        // CPU load from kernel/user times.
+        unsafe {
+            let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = (zeroed(), zeroed(), zeroed());
+            if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+                let f = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+                let (i, total) = (f(idle), f(kernel) + f(user));
+                let (di, dt) = (i.wrapping_sub(self.cpu.0), total.wrapping_sub(self.cpu.1));
+                if self.cpu.1 != 0 && dt > 0 {
+                    self.cpu_pct = (100 * dt.saturating_sub(di) / dt) as u32;
+                }
+                self.cpu = (i, total);
+            }
+        }
+        self.blocks = self.widget_blocks();
+
+        let tasks = running_windows();
+        let fg_root = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+        let mut items: Vec<Item> = self
+            .dock_cfg
+            .pinned
+            .iter()
+            .map(|p| Item { key: p.to_lowercase(), exe: p.clone(), hwnds: Vec::new(), pinned: true, active: false })
+            .collect();
+        for (hwnd, exe) in tasks {
+            let uwp = exe.to_lowercase().ends_with("applicationframehost.exe");
+            let key = if uwp { format!("uwp:{}", hwnd as usize) } else { exe.to_lowercase() };
+            let at = match items.iter().position(|i| i.key == key) {
+                Some(i) => i,
+                None => {
+                    if !self.order.contains(&key) {
+                        self.order.push(key.clone());
+                    }
+                    items.push(Item { key, exe: exe.clone(), hwnds: Vec::new(), pinned: false, active: false });
+                    items.len() - 1
+                }
+            };
+            items[at].active |= hwnd == fg_root;
+            items[at].hwnds.push(hwnd);
+        }
+        let pinned = self.dock_cfg.pinned.len();
+        let order = &self.order;
+        items[pinned..].sort_by_key(|i| order.iter().position(|k| *k == i.key));
+        // Icons are decoded once per program; keep the caches bounded.
+        if self.icons.len() > 200 {
+            self.icons.clear();
+        }
+        if self.order.len() > 200 {
+            self.order.clear();
+        }
+        for it in &items {
+            if !self.icons.contains_key(&it.key) {
+                let icon = icon_for(&it.exe, it.hwnds.first().copied());
+                self.icons.insert(it.key.clone(), icon);
+            }
+        }
+        let sig = format!(
+            "{}|{:?}|{}",
+            items.iter().map(|i| format!("{}:{}:{}", i.key, i.hwnds.len(), i.active)).collect::<Vec<_>>().join(","),
+            self.blocks,
+            self.dock_cfg.edge as u8
+        );
+        self.items = items;
+        if sig != self.sig || self.dirty || self.geom.is_none() {
+            self.sig = sig;
+            self.dirty = false;
+            self.paint();
+        }
+    }
+
+    fn widget_blocks(&self) -> Vec<(String, String)> {
+        let w = self.dock_cfg.widgets;
+        let mut out = Vec::new();
+        let t = unsafe {
+            let mut t = zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let date = format!("{}, {} {}", DAYS[(t.wDayOfWeek as usize) % 7], MONTHS[(t.wMonth as usize + 11) % 12], t.wDay);
+        let time = {
+            let (h, suffix) = if w.clock24 {
+                (t.wHour, "")
+            } else {
+                (if t.wHour % 12 == 0 { 12 } else { t.wHour % 12 }, if t.wHour < 12 { " AM" } else { " PM" })
+            };
+            if w.seconds { format!("{:02}:{:02}:{:02}{suffix}", h, t.wMinute, t.wSecond) } else { format!("{:02}:{:02}{suffix}", h, t.wMinute) }
+        };
+        match (w.clock, w.date) {
+            (true, true) => out.push((time, date)),
+            (true, false) => out.push((time, String::new())),
+            (false, true) => out.push((date, String::new())),
+            _ => {}
+        }
+        if w.cpu {
+            out.push((format!("{}%", self.cpu_pct), "CPU".into()));
+        }
+        if w.memory {
+            let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
+            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                out.push((format!("{}%", m.dwMemoryLoad), "RAM".into()));
+            }
+        }
+        if w.battery {
+            let mut p: SYSTEM_POWER_STATUS = unsafe { zeroed() };
+            if unsafe { GetSystemPowerStatus(&mut p) } != 0 && p.BatteryLifePercent <= 100 {
+                out.push((format!("{}%", p.BatteryLifePercent), if p.ACLineStatus == 1 { "Charging" } else { "Battery" }.into()));
+            }
+        }
+        out
+    }
+
+    fn ensure_fonts(&mut self, s: f32, dpi: u32) -> (HFONT, HFONT) {
+        if let Some((a, b, d)) = self.fonts {
+            if d == dpi {
+                return (a, b);
+            }
+            unsafe {
+                DeleteObject(a);
+                DeleteObject(b);
+            }
+        }
+        let make = |px: f32, weight: i32| unsafe {
+            CreateFontW(-(px * s).round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr())
+        };
+        let fonts = (make(13.0, 600), make(10.0, 400), dpi);
+        self.fonts = Some(fonts);
+        (fonts.0, fonts.1)
+    }
+
+    fn paint(&mut self) {
+        if self.dock.is_null() {
+            return;
+        }
+        let (mon, dpi) = primary_monitor();
+        let s = dpi as f32 / 96.0;
+        let d = self.dock_cfg.clone();
+        let (big, small) = self.ensure_fonts(s, dpi);
+        if self.scratch.is_none() {
+            self.scratch = Canvas::new(512, 96);
+        }
+        let Some(mut scratch) = self.scratch.take() else { return };
+        let px = |v: f32| (v * s).round() as i32;
+        let (u, pad, cell, gap) = (px(d.size.icon() as f32), px(10.0), px(d.size.icon() as f32 + 14.0), px(14.0));
+        let widths: Vec<i32> = self.blocks.iter().map(|(v, l)| text_w(&scratch, big, v).max(text_w(&scratch, small, l))).collect();
+        let cells_w = cell * (1 + self.items.len() as i32);
+        let widgets_w = if widths.is_empty() { 0 } else { gap + widths.iter().map(|w| w + gap).sum::<i32>() };
+        let (w, h) = (pad + cells_w + widgets_w + pad - if widths.is_empty() { 0 } else { gap }, u + 2 * pad);
+        let margin = px(8.0);
+        let mon_w = mon.right - mon.left;
+        let x = mon.left + (mon_w - w) / 2;
+        let y = if d.edge == Edge::Top { mon.top + margin } else { mon.bottom - margin - h };
+        let radius = px(d.radius as f32).min(h / 2);
+        let want = (x, y, w, h, radius);
+        if self.geom != Some(want) || self.canvas.as_ref().is_none_or(|c| c.w != w || c.h != h) {
+            self.geom = Some(want);
+            self.canvas = Canvas::new(w, h);
+            unsafe {
+                SetWindowPos(self.dock, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+                if SetWindowRgn(self.dock, region, 1) == 0 {
+                    DeleteObject(region);
+                }
+            }
+            self.reserve_space(mon, h + 2 * margin);
+        }
+        let Some(mut cv) = self.canvas.take() else {
+            self.scratch = Some(scratch);
+            return;
+        };
+        cv.clear();
+        let light = d.light_text();
+        let ink: [u8; 3] = if light { [255, 255, 255] } else { [22, 24, 34] };
+        if d.material == Material::Solid {
+            cv.rrect(0, 0, w, h, radius as f32, d.color, 255);
+        }
+        cv.ring(0, 0, w, h, radius as f32, (s).max(1.0), ink, if light { 46 } else { 38 });
+
+        self.hits.clear();
+        let mut cx = pad;
+        let hover_bg = |cv: &mut Canvas, x: i32| cv.rrect(x, pad / 2, cell, h - pad, px(10.0) as f32, ink, 30);
+        // Start button: four squares in the accent colour.
+        if self.hover == Some(Hit::Start) {
+            hover_bg(&mut cv, cx);
+        }
+        let q = u * 40 / 100;
+        let (ox, oy) = (cx + (cell - 2 * q - px(3.0)) / 2, pad + (u - 2 * q - px(3.0)) / 2);
+        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            cv.rrect(ox + i * (q + px(3.0)), oy + j * (q + px(3.0)), q, q, px(2.0) as f32, d.accent, 255);
+        }
+        self.hits.push(([cx, 0, cx + cell, h], Hit::Start));
+        cx += cell;
+        for (i, it) in self.items.iter().enumerate() {
+            if self.hover == Some(Hit::App(i)) {
+                hover_bg(&mut cv, cx);
+            } else if it.active {
+                cv.rrect(cx, pad / 2, cell, h - pad, px(10.0) as f32, ink, 18);
+            }
+            if let Some(Some(ic)) = self.icons.get(&it.key) {
+                draw_icon(&mut cv, ic, cx + (cell - u) / 2, pad, u, if it.hwnds.is_empty() { 200 } else { 255 });
+            }
+            if !it.hwnds.is_empty() {
+                let (dw, dh) = (if it.active { px(14.0) } else { px(5.0) }, px(3.0).max(2));
+                cv.rrect(cx + (cell - dw) / 2, pad + u + (pad - dh) / 2 + 1, dw, dh, dh as f32 / 2.0, d.accent, 255);
+            }
+            self.hits.push(([cx, 0, cx + cell, h], Hit::App(i)));
+            cx += cell;
+        }
+        if !self.blocks.is_empty() {
+            cv.rrect(cx + gap / 2, pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
+            cx += gap;
+            for ((value, label), bw) in self.blocks.iter().zip(&widths) {
+                let (vh, lh) = (px(17.0), px(13.0));
+                let top = pad + (u - vh - lh) / 2 - px(1.0);
+                draw_text(&mut cv, &mut scratch, big, value, cx, top, ink, 255);
+                draw_text(&mut cv, &mut scratch, small, label, cx, top + vh, ink, 150);
+                cx += bw + gap;
+            }
+        }
+        self.canvas = Some(cv);
+        self.scratch = Some(scratch);
+        self.present();
+    }
+
+    fn present(&self) {
+        if let (Some(cv), false) = (&self.canvas, self.dock.is_null()) {
+            unsafe {
+                let dc = GetDC(self.dock);
+                BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
+                ReleaseDC(self.dock, dc);
+            }
+        }
+    }
+
+    fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
+        self.hits.iter().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|(_, h)| *h)
+    }
+
+    fn activate(&mut self, i: usize) {
+        let Some(it) = self.items.get(i).cloned() else { return };
+        unsafe {
+            if it.hwnds.is_empty() {
+                platform::open(&it.exe);
+                return;
+            }
+            let fg = GetAncestor(GetForegroundWindow(), GA_ROOT);
+            let target = match it.hwnds.iter().position(|&h| h == fg) {
+                None => it.hwnds[0],
+                Some(_) if it.hwnds.len() == 1 => {
+                    ShowWindow(fg, SW_MINIMIZE);
+                    return;
+                }
+                Some(p) => it.hwnds[(p + 1) % it.hwnds.len()],
+            };
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            SetForegroundWindow(target);
+        }
+    }
+
+    // ------------------------------------------------------ window theme
+
+    fn exe_name(&mut self, h: HWND) -> String {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if let Some(name) = self.pids.get(&pid) {
+            return name.clone();
+        }
+        let name = exe_path(pid).unwrap_or_default();
+        if self.pids.len() > 256 {
+            self.pids.clear();
+        }
+        self.pids.insert(pid, name.clone());
+        name
+    }
+
+    fn theme_window(&mut self, h: HWND) {
+        if !self.theme.active() || self.themed.contains_key(&(h as isize)) {
+            return;
+        }
+        unsafe {
+            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 {
+                return;
+            }
+            // Only real framed windows; menus, tooltips, the dock and the shell are left alone.
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if style & WS_CAPTION != WS_CAPTION || pid == GetCurrentProcessId() || GetAncestor(h, GA_ROOT) != h {
+                return;
+            }
+        }
+        let exe = self.exe_name(h);
+        let t = self.theme.clone();
+        let mut orig = Orig::default();
+        if !exe.is_empty() && t.excluded(&exe) {
+            self.themed.insert(h as isize, orig);
+            return;
+        }
+        if t.titlebar != TitleBar::Leave {
+            orig.dark = dwm_get(h, DWMWA_USE_IMMERSIVE_DARK_MODE);
+            dwm_set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, (t.titlebar == TitleBar::Dark) as u32);
+        }
+        if t.backdrop != Backdrop::Leave {
+            let kind = match t.backdrop {
+                Backdrop::Mica => 2,
+                Backdrop::Acrylic => 3,
+                _ => 4,
+            };
+            orig.backdrop = dwm_set(h, DWMWA_SYSTEMBACKDROP_TYPE, kind);
+        }
+        if t.tint_titles {
+            let [r, g, b] = t.color.map(u32::from);
+            let colorref = r | (g << 8) | (b << 16);
+            let text = if 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 150.0 { 0x0000_0000 } else { 0x00FF_FFFF };
+            dwm_set(h, DWMWA_CAPTION_COLOR, colorref);
+            dwm_set(h, DWMWA_BORDER_COLOR, colorref);
+            dwm_set(h, DWMWA_TEXT_COLOR, text);
+            orig.colors = true;
+        }
+        if t.corners != Corners::Leave {
+            let pref = match t.corners {
+                Corners::Square => 1,
+                Corners::Round => 2,
+                _ => 3,
+            };
+            orig.corner = dwm_set(h, DWMWA_WINDOW_CORNER_PREFERENCE, pref);
+        }
+        self.themed.insert(h as isize, orig);
+    }
+
+    fn theme_pass(&mut self) {
+        self.themed.retain(|&h, _| unsafe { IsWindow(h as HWND) != 0 });
+        if !self.theme.active() {
+            return;
+        }
+        for h in top_windows() {
+            self.theme_window(h);
+        }
+    }
+
+    fn revert_themes(&mut self) {
+        const DEFAULT_COLOR: u32 = 0xFFFF_FFFF;
+        for (h, o) in std::mem::take(&mut self.themed) {
+            let h = h as HWND;
+            if unsafe { IsWindow(h) } == 0 {
+                continue;
+            }
+            if let Some(dark) = o.dark {
+                dwm_set(h, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+            }
+            if o.backdrop {
+                dwm_set(h, DWMWA_SYSTEMBACKDROP_TYPE, 0);
+            }
+            if o.colors {
+                dwm_set(h, DWMWA_CAPTION_COLOR, DEFAULT_COLOR);
+                dwm_set(h, DWMWA_BORDER_COLOR, DEFAULT_COLOR);
+                dwm_set(h, DWMWA_TEXT_COLOR, DEFAULT_COLOR);
+            }
+            if o.corner {
+                dwm_set(h, DWMWA_WINDOW_CORNER_PREFERENCE, 0);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- tray
+
+    fn tray(&self, op: NOTIFY_ICON_MESSAGE) {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.msg;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY;
+            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            let mut pmc: PROCESS_MEMORY_COUNTERS = zeroed();
+            pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let mb = if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 { pmc.WorkingSetSize as f32 / 1_048_576.0 } else { 0.0 };
+            let tip: Vec<u16> = format!("Taskbar Studio helper: {mb:.1} MB").encode_utf16().take(127).collect();
+            nid.szTip[..tip.len()].copy_from_slice(&tip);
+            Shell_NotifyIconW(op, &nid);
+        }
+    }
+
+    /// Undo everything this process changed.
+    fn shutdown(&mut self) {
+        self.destroy_dock();
+        self.revert_themes();
+        platform::tick_effects(&Effects::default(), &mut self.flags);
+        unsafe {
+            for h in self.hooks.drain(..) {
+                UnhookWinEvent(h);
+            }
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.msg;
+            nid.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if let Some((a, b, _)) = self.fonts.take() {
+                DeleteObject(a);
+                DeleteObject(b);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_TEXT_COLOR: u32 = 36;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMWA_CLOAKED: u32 = 14;
+
+/// Older Windows builds reject attributes they do not know; that is not an error for us.
+fn dwm_set(h: HWND, attr: u32, value: u32) -> bool {
+    unsafe { DwmSetWindowAttribute(h, attr as _, (&value as *const u32).cast(), 4) >= 0 }
+}
+
+fn dwm_get(h: HWND, attr: u32) -> Option<u32> {
+    let mut value = 0u32;
+    (unsafe { DwmGetWindowAttribute(h, attr as _, (&mut value as *mut u32).cast(), 4) } >= 0).then_some(value)
+}
+
+fn exe_path(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn primary_monitor() -> (RECT, u32) {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) != 0 {
+            dx = 96;
+        }
+        (mi.rcMonitor, dx.max(96))
+    }
+}
+
+unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+    unsafe { (*(lparam as *mut Vec<HWND>)).push(h) };
+    1
+}
+
+fn top_windows() -> Vec<HWND> {
+    let mut list: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(collect), (&mut list as *mut Vec<HWND>) as LPARAM) };
+    list
+}
+
+/// Windows that would have a taskbar button, with the program that owns them (z-order).
+fn running_windows() -> Vec<(HWND, String)> {
+    let mut out = Vec::new();
+    let me = unsafe { GetCurrentProcessId() };
+    for h in top_windows() {
+        unsafe {
+            if IsWindowVisible(h) == 0 || GetWindowTextLengthW(h) == 0 {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let owned = !GetWindow(h, GW_OWNER).is_null();
+            if (ex & WS_EX_TOOLWINDOW != 0 || owned) && ex & WS_EX_APPWINDOW == 0 {
+                continue;
+            }
+            if dwm_get(h, DWMWA_CLOAKED).unwrap_or(0) != 0 {
+                continue;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(h, class.as_mut_ptr(), 64) as usize;
+            if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&String::from_utf16_lossy(&class[..n]).as_str()) {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == me {
+                continue;
+            }
+            if let Some(exe) = exe_path(pid) {
+                out.push((h, exe));
+            }
+        }
+    }
+    out
+}
+
+fn icon_for(exe: &str, hwnd: Option<HWND>) -> Option<Icon> {
+    unsafe {
+        let mut info: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(wide(exe).as_ptr(), FILE_ATTRIBUTE_NORMAL, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
+        if ok != 0 && !info.hIcon.is_null() {
+            let icon = decode_icon(info.hIcon);
+            DestroyIcon(info.hIcon);
+            if icon.is_some() {
+                return icon;
+            }
+        }
+        // Store apps and anything without a file icon: ask the window itself.
+        let h = hwnd?;
+        let mut out = 0usize;
+        SendMessageTimeoutW(h, WM_GETICON, ICON_BIG as usize, 0, SMTO_ABORTIFHUNG, 80, &mut out);
+        if out != 0 {
+            return decode_icon(out as HICON);
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    unsafe {
+        if hwnd.is_null() || id_object != 0 || id_child != 0 || !GetParent(hwnd).is_null() {
+            return;
+        }
+        PostMessageW(MSG_WND.load(Ordering::Relaxed) as HWND, WM_THEME, hwnd as usize, 0);
+    }
+}
+
+unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        static EXPLORER_RESTART: AtomicIsize = AtomicIsize::new(0);
+        if EXPLORER_RESTART.load(Ordering::Relaxed) == 0 {
+            EXPLORER_RESTART.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) as isize, Ordering::Relaxed);
+        }
+        match msg {
+            WM_TIMER => {
+                with(|e| e.tick());
+                return 0;
+            }
+            WM_THEME => {
+                with(|e| e.theme_window(wp as HWND));
+                return 0;
+            }
+            WM_TRAY => {
+                match (lp & 0xFFFF) as u32 {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                    WM_LBUTTONDBLCLK => open_settings(),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_ENDSESSION if wp != 0 => {
+                with(|e| e.shutdown());
+                return 0;
+            }
+            m if m as isize == EXPLORER_RESTART.load(Ordering::Relaxed) => {
+                with(|e| e.on_explorer_restart());
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                with(|e| {
+                    if let Some(cv) = &e.canvas {
+                        BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                with(|e| {
+                    let hover = e.hit_at(x, y);
+                    if !e.tracking {
+                        let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        TrackMouseEvent(&mut t);
+                        e.tracking = true;
+                    }
+                    if hover != e.hover {
+                        e.hover = hover;
+                        e.paint();
+                    }
+                });
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                with(|e| {
+                    e.tracking = false;
+                    if e.hover.take().is_some() {
+                        e.paint();
+                    }
+                });
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                with(|e| match e.hit_at(x, y) {
+                    Some(Hit::Start) => {
+                        keybd_event(VK_LWIN as u8, 0, 0, 0);
+                        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    Some(Hit::App(i)) => e.activate(i),
+                    None => {}
+                });
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                let target = with(|e| match e.hit_at(x, y) {
+                    Some(Hit::App(i)) => e.items.get(i).cloned(),
+                    _ => None,
+                })
+                .flatten();
+                dock_menu(hwnd, target);
+                return 0;
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                with(|e| {
+                    e.geom = None;
+                    e.dirty = true;
+                });
+                return 0;
+            }
+            WM_BAR => {
+                if wp == ABN_POSCHANGED as usize {
+                    with(|e| {
+                        e.bar_sig = (0, 0, 0, 0, false);
+                        e.geom = None;
+                    });
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+fn open_settings() {
+    unsafe {
+        let existing = FindWindowW(null(), wide("Taskbar Studio").as_ptr());
+        if !existing.is_null() {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        } else if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
+}
+
+fn menu(owner: HWND, entries: &[(u32, &str)], top: bool) -> u32 {
+    unsafe {
+        let m = CreatePopupMenu();
+        for &(id, text) in entries {
+            if id == 0 {
+                AppendMenuW(m, MF_SEPARATOR, 0, null());
+            } else {
+                AppendMenuW(m, MF_STRING, id as usize, wide(text).as_ptr());
+            }
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        SetForegroundWindow(owner);
+        let align = if top { TPM_TOPALIGN } else { TPM_BOTTOMALIGN };
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, p.x, p.y, 0, owner, null());
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        cmd as u32
+    }
+}
+
+fn tray_menu(owner: HWND) {
+    match menu(owner, &[(1, "Open Taskbar Studio"), (0, ""), (2, "Exit and restore")], false) {
+        1 => open_settings(),
+        2 => unsafe { PostQuitMessage(0) },
+        _ => {}
+    }
+}
+
+fn dock_menu(owner: HWND, item: Option<Item>) {
+    let top = with(|e| e.dock_cfg.edge == Edge::Top).unwrap_or(false);
+    let mut entries: Vec<(u32, &str)> = Vec::new();
+    if let Some(it) = &item {
+        if it.pinned || !it.key.starts_with("uwp:") {
+            entries.push((1, if it.pinned { "Unpin from dock" } else { "Pin to dock" }));
+        }
+        if !it.hwnds.is_empty() {
+            entries.push((2, "Close window"));
+        }
+        entries.push((0, ""));
+    }
+    entries.extend([(3, "Taskbar Studio settings"), (4, "Exit and restore")]);
+    match menu(owner, &entries, top) {
+        1 => {
+            if let Some(it) = item {
+                toggle_pin(&it);
+            }
+        }
+        2 => {
+            if let Some(h) = item.and_then(|i| i.hwnds.first().copied()) {
+                unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+            }
+        }
+        3 => open_settings(),
+        4 => unsafe { PostQuitMessage(0) },
+        _ => {}
+    }
+}
+
+/// Pinning edits the saved profile and the live dock together.
+fn toggle_pin(it: &Item) {
+    let edit = |pins: &mut Vec<String>| {
+        if let Some(at) = pins.iter().position(|p| p.eq_ignore_ascii_case(&it.exe)) {
+            pins.remove(at);
+        } else if pins.len() < MAX_PINNED {
+            pins.push(it.exe.clone());
+        }
+    };
+    let mut cfg = Config::load();
+    if let Some(d) = cfg.applied_dock.as_mut() {
+        edit(&mut d.pinned);
+    }
+    if let Some(p) = cfg.profiles.get_mut(cfg.active) {
+        edit(&mut p.dock.pinned);
+    }
+    if cfg.save().is_ok() {
+        // The next tick notices the new file and rebuilds the dock.
+    }
+}
+
+pub fn run() {
+    unsafe {
+        // Sharp rendering and correct pixel coordinates on high-DPI screens.
+        SetProcessDpiAwarenessContext(-4isize as *mut c_void);
+        let mutex = CreateMutexW(null(), 0, wide(platform::MUTEX).as_ptr());
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        let stop = CreateEventW(null(), 1, 0, wide(platform::STOP).as_ptr());
+        if stop.is_null() {
+            return;
+        }
+        // If anything goes wrong, never leave the user without a taskbar.
+        std::panic::set_hook(Box::new(|_| platform::release_taskbar()));
+
+        let hinst = GetModuleHandleW(null());
+        let procs: [(&str, WNDPROC); 2] = [("TaskbarStudioMsg", Some(msg_proc)), ("TaskbarStudioDock", Some(dock_proc))];
+        for (name, proc_) in procs {
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: proc_,
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: wide(name).leak().as_ptr(),
+            };
+            RegisterClassW(&class);
+        }
+        let msg = CreateWindowExW(0, wide("TaskbarStudioMsg").as_ptr(), wide("Taskbar Studio helper").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
+        if msg.is_null() {
+            return;
+        }
+        MSG_WND.store(msg as isize, Ordering::Relaxed);
+        ENGINE.with(|cell| *cell.borrow_mut() = Some(Engine::new(msg, stop)));
+        with(|e| {
+            e.hooks = [(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)]
+                .into_iter()
+                .map(|(lo, hi)| SetWinEventHook(lo, hi, null_mut(), Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
+                .filter(|h| !h.is_null())
+                .collect();
+            e.tray(NIM_ADD);
+            e.reload(true);
+        });
+        SetTimer(msg, 1, TICK_MS, None);
+        let mut m: MSG = zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        KillTimer(msg, 1);
+        if let Some(mut engine) = ENGINE.with(|cell| cell.borrow_mut().take()) {
+            engine.shutdown();
+        }
+        DestroyWindow(msg);
+        CloseHandle(stop);
+        CloseHandle(mutex);
+    }
+}

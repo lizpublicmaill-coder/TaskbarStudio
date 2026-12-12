@@ -1,1 +1,51 @@
-# TaskbarStudio
+# Taskbar Studio 0.2
+
+Windows 11 customiser in Rust: taskbar tweaks, a LumaBar-style **dock with widgets**, and a
+**theme for other apps' windows** (File Explorer, Settings, Notepad...). No Electron, no admin
+rights, no injection into Explorer, no system files touched.
+
+## Build
+- **On your PC:** install Rust from https://rustup.rs (accept the Visual Studio C++ build tools), then
+  `cargo build --release`. The app is `target\release\taskbar-studio.exe`.
+- **On GitHub:** push this folder, open Actions, download the artifact.
+
+Put the exe somewhere permanent before enabling "Apply my look when I sign in".
+
+## Why it is light
+Two modes in one exe:
+- **Helper** (`--background`): plain Win32 + a tiny software renderer. No GPU, no UI toolkit. It runs the
+  dock, the window theming and the taskbar effects. Hover its tray icon to see its real memory use.
+- **Settings window**: opens on demand and closes when you are done. It is not kept running.
+
+The helper wakes twice a second and redraws only when something changed.
+
+## What works how
+| Feature | Method | Reliability |
+|---|---|---|
+| Dock (apps, pinned, running dots, widgets) | own window + app bar API, software drawn | new, untested on real Windows |
+| Dock blur / acrylic | undocumented SetWindowCompositionAttribute | varies by build; Solid and Clear are safest |
+| Hide Windows taskbar | auto-hide API, or ShowWindow hide | documented calls |
+| Theme other apps' windows | DwmSetWindowAttribute per window (title bar dark/light, color, Mica/Acrylic backdrop, corners) | Windows 11; colors need build 22000, backdrop 22621 |
+| Dark / light mode | per-user registry (the Settings > Colors switch) | normal Windows setting |
+| Taskbar alignment, combine, search, etc. | per-user registry | normal Windows settings |
+| Taskbar position, small buttons | per-user registry | needs the movable-taskbar update |
+| Taskbar opacity, rounded / floating shape, material | window APIs | unsupported use, varies by build |
+
+Limits: backdrops only show where an app leaves its title bar or toolbar transparent; apps with their
+own title bar (many browsers, chat apps) and windows running as administrator are not changed.
+There are 5 built-in widgets, not 100+. No right alignment, custom pixel taskbar size or icon spacing
+(these need Explorer injection).
+
+## Recovery
+Press **Restore** in the app, or run `taskbar-studio.exe --restore`. This brings back the Windows
+taskbar (auto-hide, visibility), registry settings, window frames and effects.
+Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also undoes everything.
+
+## Test checklist on a real PC
+1. Dock page: tick "Use the dock", style "Solid", Apply. A dock appears, the taskbar hides.
+2. Open and close apps: icons appear with a dot while running; click to focus or minimize.
+3. Right-click an icon: Pin / Close. Right-click again: Unpin.
+4. Style "Liquid Glass": is the background blurred, flat, or black? (please report)
+5. Windows theme: enable, Title bars Dark, Backdrop Mica, Apply. Open File Explorer.
+6. Restart Explorer from Task Manager: the dock and taskbar state return within a second.
+7. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.
