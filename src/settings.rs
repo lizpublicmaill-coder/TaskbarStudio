@@ -201,11 +201,15 @@ pub struct Widgets {
     pub music: bool,
     /// A spot to drop files for quick access.
     pub shelf: bool,
+    /// The "^" button that opens Windows' quick settings.
+    pub tray: bool,
+    /// Show the open windows of an app when the mouse rests on its icon.
+    pub previews: bool,
 }
 
 impl Default for Widgets {
     fn default() -> Self {
-        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true }
+        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true, tray: true, previews: true }
     }
 }
 

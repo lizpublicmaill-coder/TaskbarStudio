@@ -12,7 +12,11 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+use windows_sys::Win32::Globalization::{DATE_SHORTDATE, GetDateFormatEx};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmGetWindowAttribute,
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,6 +39,47 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_BAR: u32 = WM_APP + 3;
 const TICK_MS: u32 = 500;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+// Hover preview geometry, in 96-dpi pixels.
+const PV_W: f32 = 220.0;
+const PV_H: f32 = 124.0;
+const PV_TITLE: f32 = 26.0;
+const PV_CLOSE: f32 = 20.0;
+const PV_MAX: usize = 8;
+
+/// The picture area of a preview cell.
+fn pv_slot(cell: [i32; 4], s: f32) -> [i32; 4] {
+    let px = |v: f32| (v * s).round() as i32;
+    [cell[0] + px(6.0), cell[1] + px(PV_TITLE), cell[2] - px(12.0), px(PV_H) - px(6.0)]
+}
+
+/// Ask DWM to draw `src` inside `dst`, scaled down to fit `slot`. Returns the thumbnail handle or 0.
+fn register_thumb(dst: HWND, src: HWND, slot: [i32; 4]) -> isize {
+    unsafe {
+        let mut t: isize = 0;
+        if DwmRegisterThumbnail(dst, src, &mut t) < 0 || t == 0 {
+            return 0;
+        }
+        let mut size = SIZE { cx: 0, cy: 0 };
+        let (mut w, mut h) = (slot[2], slot[3]);
+        if DwmQueryThumbnailSourceSize(t, &mut size) >= 0 && size.cx > 0 && size.cy > 0 {
+            let k = (slot[2] as f32 / size.cx as f32).min(slot[3] as f32 / size.cy as f32).min(1.0);
+            w = ((size.cx as f32 * k) as i32).max(1);
+            h = ((size.cy as f32 * k) as i32).max(1);
+        }
+        let (x, y) = (slot[0] + (slot[2] - w) / 2, slot[1] + (slot[3] - h) / 2);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT { left: x, top: y, right: x + w, bottom: y + h },
+            rcSource: zeroed(),
+            opacity: 255,
+            fVisible: 1,
+            fSourceClientAreaOnly: 0,
+        };
+        DwmUpdateThumbnailProperties(t, &props);
+        t
+    }
+}
 
 static MSG_WND: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
@@ -174,6 +219,50 @@ fn tri(cv: &mut Canvas, p: [(f32, f32); 3], rgb: [u8; 3]) {
             }
             cv.blend(x, y, rgb, hit * 255 / 16);
         }
+    }
+}
+
+/// Anti-aliased line segment with round ends (used for the chevron and the close cross).
+fn seg(cv: &mut Canvas, a: (f32, f32), b: (f32, f32), th: f32, rgb: [u8; 3], alpha: u32) {
+    let (min_x, max_x) = ((a.0.min(b.0) - th).floor() as i32, (a.0.max(b.0) + th).ceil() as i32);
+    let (min_y, max_y) = ((a.1.min(b.1) - th).floor() as i32, (a.1.max(b.1) + th).ceil() as i32);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = (dx * dx + dy * dy).max(0.0001);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let t = (((fx - a.0) * dx + (fy - a.1) * dy) / len2).clamp(0.0, 1.0);
+            let d = ((fx - a.0 - t * dx).powi(2) + (fy - a.1 - t * dy).powi(2)).sqrt();
+            let c = (th / 2.0 + 0.5 - d).clamp(0.0, 1.0);
+            cv.blend(x, y, rgb, (c * alpha as f32) as u32);
+        }
+    }
+}
+
+/// Shorten `s` with an ellipsis until it fits in `max` pixels.
+fn fit_text(scratch: &Canvas, font: HFONT, s: &str, max: i32) -> String {
+    let s: String = s.chars().take(120).collect();
+    if text_w(scratch, font, &s) <= max {
+        return s;
+    }
+    let mut chars: Vec<char> = s.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t: String = chars.iter().collect::<String>().trim_end().to_string() + "\u{2026}";
+        if text_w(scratch, font, &t) <= max {
+            return t;
+        }
+    }
+    String::new()
+}
+
+/// Press a Windows shortcut such as Win+A.
+fn win_combo(key: u8) {
+    unsafe {
+        keybd_event(VK_LWIN as u8, 0, 0, 0);
+        keybd_event(key, 0, 0, 0);
+        keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
     }
 }
 
@@ -326,6 +415,8 @@ enum Hit {
     App(usize),
     Shelf,
     Media(u8),
+    Chevron,
+    Clock,
 }
 
 #[derive(Default)]
@@ -334,6 +425,15 @@ struct Orig {
     backdrop: bool,
     colors: bool,
     corner: bool,
+}
+
+/// One window shown in the hover preview.
+struct PvWin {
+    hwnd: HWND,
+    title: String,
+    thumb: isize,
+    /// Cell rectangle inside the preview window.
+    cell: [i32; 4],
 }
 
 struct Engine {
@@ -350,7 +450,7 @@ struct Engine {
     dock: HWND,
     canvas: Option<Canvas>,
     scratch: Option<Canvas>,
-    fonts: Option<(HFONT, HFONT, u32)>,
+    fonts: Option<(HFONT, HFONT, HFONT, u32)>,
     geom: Option<(i32, i32, i32, i32, i32)>,
     items: Vec<Item>,
     order: Vec<String>,
@@ -370,6 +470,15 @@ struct Engine {
     bar_sig: (i32, i32, i32, i32, bool),
     shelf: Vec<String>,
     note: Option<(String, u32, Instant)>,
+    // hover preview
+    pv: HWND,
+    pv_canvas: Option<Canvas>,
+    pv_wins: Vec<PvWin>,
+    pv_key: String,
+    pv_hover: Option<(usize, bool)>,
+    pv_miss: u8,
+    pv_tracking: bool,
+    pv_s: f32,
     // window theming
     themed: HashMap<isize, Orig>,
     pids: HashMap<u32, String>,
@@ -410,6 +519,14 @@ impl Engine {
             bar_sig: (0, 0, 0, 0, false),
             shelf: Vec::new(),
             note: None,
+            pv: null_mut(),
+            pv_canvas: None,
+            pv_wins: Vec::new(),
+            pv_key: String::new(),
+            pv_hover: None,
+            pv_miss: 0,
+            pv_tracking: false,
+            pv_s: 1.0,
             themed: HashMap::new(),
             pids: HashMap::new(),
         }
@@ -555,6 +672,7 @@ impl Engine {
     }
 
     fn destroy_dock(&mut self) {
+        self.hide_preview();
         unsafe {
             if self.bar_registered {
                 let mut abd = self.appbar_data();
@@ -639,6 +757,9 @@ impl Engine {
                 }
             }
             if cover == self.shown {
+                if cover {
+                    self.hide_preview();
+                }
                 self.shown = !cover;
                 ShowWindow(self.dock, if cover { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
@@ -715,6 +836,16 @@ impl Engine {
             self.shelf.len()
         );
         self.items = items;
+        if self.pv_visible() {
+            let key = self.pv_key.clone();
+            let mut now: Vec<isize> = self.items.iter().find(|it| it.key == key).map(|it| it.hwnds.iter().take(PV_MAX).map(|&h| h as isize).collect()).unwrap_or_default();
+            let mut shown: Vec<isize> = self.pv_wins.iter().map(|w| w.hwnd as isize).collect();
+            now.sort_unstable();
+            shown.sort_unstable();
+            if now != shown {
+                self.hide_preview();
+            }
+        }
         if sig != self.sig || self.dirty || self.geom.is_none() {
             self.sig = sig;
             self.dirty = false;
@@ -730,9 +861,12 @@ impl Engine {
             GetLocalTime(&mut t);
             t
         };
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        let date = format!("{}, {} {}", DAYS[(t.wDayOfWeek as usize) % 7], MONTHS[(t.wMonth as usize + 11) % 12], t.wDay);
+        // Short date in the user's own regional format, like the Windows clock.
+        let date = {
+            let mut buf = [0u16; 40];
+            let n = unsafe { GetDateFormatEx(null(), DATE_SHORTDATE, &t, null(), buf.as_mut_ptr(), buf.len() as i32, null()) };
+            if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { format!("{}/{}/{}", t.wMonth, t.wDay, t.wYear) }
+        };
         let time = {
             let (h, suffix) = if w.clock24 {
                 (t.wHour, "")
@@ -766,22 +900,23 @@ impl Engine {
         out
     }
 
-    fn ensure_fonts(&mut self, s: f32, dpi: u32) -> (HFONT, HFONT) {
-        if let Some((a, b, d)) = self.fonts {
+    fn ensure_fonts(&mut self, s: f32, dpi: u32) -> (HFONT, HFONT, HFONT) {
+        if let Some((a, b, c, d)) = self.fonts {
             if d == dpi {
-                return (a, b);
+                return (a, b, c);
             }
             unsafe {
                 DeleteObject(a);
                 DeleteObject(b);
+                DeleteObject(c);
             }
         }
         let make = |px: f32, weight: i32| unsafe {
             CreateFontW(-(px * s).round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, wide("Segoe UI").as_ptr())
         };
-        let fonts = (make(13.0, 600), make(10.0, 400), dpi);
+        let fonts = (make(13.0, 600), make(10.0, 400), make(12.0, 400), dpi);
         self.fonts = Some(fonts);
-        (fonts.0, fonts.1)
+        (fonts.0, fonts.1, fonts.2)
     }
 
     fn paint(&mut self) {
@@ -791,20 +926,25 @@ impl Engine {
         let (mon, dpi) = primary_monitor();
         let s = dpi as f32 / 96.0;
         let d = self.dock_cfg.clone();
-        let (big, small) = self.ensure_fonts(s, dpi);
+        let (big, small, _) = self.ensure_fonts(s, dpi);
         if self.scratch.is_none() {
-            self.scratch = Canvas::new(512, 96);
+            self.scratch = Canvas::new(640, 96);
         }
         let Some(mut scratch) = self.scratch.take() else { return };
         let px = |v: f32| (v * s).round() as i32;
         let (u, pad, cell, gap) = (px(d.size.icon() as f32), px(10.0), px(d.size.icon() as f32 + 14.0), px(14.0));
-        let widths: Vec<i32> = self.blocks.iter().map(|(v, l)| text_w(&scratch, big, v).max(text_w(&scratch, small, l))).collect();
+        let (card_pad, gap2) = (px(14.0), px(8.0));
+        let widths: Vec<i32> = self.blocks.iter().map(|(v, l)| text_w(&scratch, big, v).max(text_w(&scratch, small, l)) + 2 * card_pad).collect();
         let cells_w = cell * (1 + self.items.len() as i32);
-        let widgets_w = if widths.is_empty() { 0 } else { gap + widths.iter().map(|w| w + gap).sum::<i32>() };
+        let h = u + 2 * pad;
+        let card_h = h - pad;
+        let chevron_w = if d.widgets.tray { card_h } else { 0 };
+        let n_right = d.widgets.tray as i32 + widths.len() as i32;
+        let right_w = if n_right == 0 { 0 } else { gap + chevron_w + widths.iter().sum::<i32>() + gap2 * (n_right - 1) };
         let mw = px(28.0);
         let shelf_w = if d.widgets.shelf { cell } else { 0 };
         let music_w = if d.widgets.music { 3 * mw } else { 0 };
-        let (w, h) = (pad + cells_w + shelf_w + music_w + widgets_w + pad - if widths.is_empty() { 0 } else { gap }, u + 2 * pad);
+        let w = pad + cells_w + shelf_w + music_w + right_w + pad;
         let margin = px(8.0);
         let mon_w = mon.right - mon.left;
         let x = mon.left + (mon_w - w) / 2;
@@ -913,20 +1053,336 @@ impl Engine {
                 cx += mw;
             }
         }
-        if !self.blocks.is_empty() {
+        if n_right > 0 {
             cv.rrect(cx + gap / 2, pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
             cx += gap;
-            for ((value, label), bw) in self.blocks.iter().zip(&widths) {
-                let (vh, lh) = (px(17.0), px(13.0));
-                let top = pad + (u - vh - lh) / 2 - px(1.0);
-                draw_text(&mut cv, &mut scratch, big, value, cx, top, ink, 255);
-                draw_text(&mut cv, &mut scratch, small, label, cx, top + vh, ink, 150);
-                cx += bw + gap;
+            let card_r = px(12.0) as f32;
+            if d.widgets.tray {
+                let hot = self.hover == Some(Hit::Chevron);
+                cv.rrect(cx, pad / 2, chevron_w, card_h, card_r, ink, if hot { 34 } else { 14 });
+                cv.ring(cx, pad / 2, chevron_w, card_h, card_r, s.max(1.0), ink, 34);
+                let (mx, my, a) = (cx as f32 + chevron_w as f32 / 2.0, h as f32 / 2.0 + 1.0 * s, 5.0 * s);
+                seg(&mut cv, (mx - a, my + a / 2.0), (mx, my - a / 2.0), 1.6 * s, ink, 230);
+                seg(&mut cv, (mx, my - a / 2.0), (mx + a, my + a / 2.0), 1.6 * s, ink, 230);
+                self.hits.push(([cx, 0, cx + chevron_w, h], Hit::Chevron));
+                cx += chevron_w + if self.blocks.is_empty() { 0 } else { gap2 };
+            }
+            let clock_on = d.widgets.clock || d.widgets.date;
+            let count = self.blocks.len();
+            for (k, ((value, label), bw)) in self.blocks.iter().zip(&widths).enumerate() {
+                let is_clock = k == 0 && clock_on;
+                let hot = is_clock && self.hover == Some(Hit::Clock);
+                cv.rrect(cx, pad / 2, *bw, card_h, card_r, ink, if hot { 34 } else { 14 });
+                cv.ring(cx, pad / 2, *bw, card_h, card_r, s.max(1.0), ink, 34);
+                let (vh, lh) = (px(17.0), if label.is_empty() { 0 } else { px(13.0) });
+                let top = pad / 2 + (card_h - vh - lh) / 2;
+                let vw = text_w(&scratch, big, value);
+                draw_text(&mut cv, &mut scratch, big, value, cx + (*bw - vw) / 2, top, ink, 255);
+                if lh > 0 {
+                    let lw = text_w(&scratch, small, label);
+                    draw_text(&mut cv, &mut scratch, small, label, cx + (*bw - lw) / 2, top + vh, ink, 150);
+                }
+                if is_clock {
+                    self.hits.push(([cx, 0, cx + *bw, h], Hit::Clock));
+                }
+                cx += *bw + if k + 1 < count { gap2 } else { 0 };
             }
         }
         self.canvas = Some(cv);
         self.scratch = Some(scratch);
         self.present();
+    }
+
+    // ------------------------------------------------------- hover preview
+    //
+    // Thumbnails are drawn by Windows' own compositor (DWM), so this costs no memory of ours
+    // beyond a small canvas that only exists while the popup is open.
+
+    fn pv_visible(&self) -> bool {
+        !self.pv.is_null()
+    }
+
+    fn on_hover_change(&mut self) {
+        unsafe {
+            KillTimer(self.dock, 2);
+        }
+        match self.hover {
+            Some(Hit::App(i)) if self.dock_cfg.widgets.previews && self.items.get(i).is_some_and(|it| !it.hwnds.is_empty()) => {
+                if self.pv_visible() {
+                    if self.pv_key != self.items[i].key {
+                        self.show_preview(i);
+                    }
+                } else {
+                    unsafe {
+                        SetTimer(self.dock, 2, 350, None);
+                    }
+                }
+            }
+            _ => self.hide_preview(),
+        }
+    }
+
+    fn pv_timer(&mut self, id: usize) {
+        match id {
+            2 => {
+                unsafe {
+                    KillTimer(self.dock, 2);
+                }
+                if let (Some(Hit::App(i)), false) = (self.hover, self.pv_visible()) {
+                    self.show_preview(i);
+                }
+            }
+            3 => self.pv_watch(),
+            _ => {}
+        }
+    }
+
+    /// Close the popup once the mouse has left both the dock and the popup for a moment.
+    fn pv_watch(&mut self) {
+        if self.pv.is_null() || self.dock.is_null() {
+            self.hide_preview();
+            return;
+        }
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut p);
+            let rect = |h: HWND| {
+                let mut r: RECT = zeroed();
+                GetWindowRect(h, &mut r);
+                r
+            };
+            let (a, b) = (rect(self.dock), rect(self.pv));
+            let inside = |r: &RECT| r.left < r.right && r.top < r.bottom && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+            // The strip between the two windows, so the mouse can travel from one to the other.
+            let (top, bottom) = if b.bottom <= a.top {
+                (b.bottom, a.top)
+            } else if a.bottom <= b.top {
+                (a.bottom, b.top)
+            } else {
+                (0, 0)
+            };
+            let bridge = RECT { left: a.left.max(b.left), right: a.right.min(b.right), top, bottom };
+            if inside(&a) || inside(&b) || inside(&bridge) {
+                self.pv_miss = 0;
+            } else {
+                self.pv_miss += 1;
+                if self.pv_miss >= 2 {
+                    self.hide_preview();
+                }
+            }
+        }
+    }
+
+    fn free_thumbs(&mut self) {
+        for w in &mut self.pv_wins {
+            if w.thumb != 0 {
+                unsafe {
+                    DwmUnregisterThumbnail(w.thumb);
+                }
+                w.thumb = 0;
+            }
+        }
+    }
+
+    fn hide_preview(&mut self) {
+        unsafe {
+            if !self.dock.is_null() {
+                KillTimer(self.dock, 2);
+                KillTimer(self.dock, 3);
+            }
+        }
+        self.free_thumbs();
+        if !self.pv.is_null() {
+            unsafe {
+                DestroyWindow(self.pv);
+            }
+            self.pv = null_mut();
+        }
+        self.pv_canvas = None;
+        self.pv_wins.clear();
+        self.pv_key.clear();
+        self.pv_hover = None;
+        self.pv_tracking = false;
+        self.pv_miss = 0;
+    }
+
+    fn show_preview(&mut self, i: usize) {
+        self.free_thumbs();
+        let Some(it) = self.items.get(i).cloned() else { return };
+        let Some((dx, dy, dw, dh, _)) = self.geom else { return };
+        if it.hwnds.is_empty() || self.dock.is_null() {
+            self.hide_preview();
+            return;
+        }
+        let (mon, dpi) = primary_monitor();
+        let s = dpi as f32 / 96.0;
+        let px = |v: f32| (v * s).round() as i32;
+        let (tw, pad, gap) = (px(PV_W), px(10.0), px(10.0));
+        let wins: Vec<HWND> = it.hwnds.iter().copied().take(PV_MAX).collect();
+        let n = wins.len() as i32;
+        let cols = n.min(4);
+        let rows = (n + cols - 1) / cols;
+        let cell_h = px(PV_TITLE + PV_H);
+        let (w, h) = (pad * 2 + cols * tw + (cols - 1) * gap, pad * 2 + rows * cell_h + (rows - 1) * gap);
+        let anchor = self.hits.iter().find(|(_, hit)| *hit == Hit::App(i)).map(|(r, _)| dx + (r[0] + r[2]) / 2).unwrap_or(dx + dw / 2);
+        let margin = px(8.0);
+        let x = (anchor - w / 2).min(mon.right - margin - w).max(mon.left + margin);
+        let y = if self.dock_cfg.edge == Edge::Top { dy + dh + margin } else { dy - margin - h };
+        let radius = px(16.0);
+        unsafe {
+            if self.pv.is_null() {
+                self.pv = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    wide("TaskbarStudioPreview").as_ptr(),
+                    wide("Taskbar Studio preview").as_ptr(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if self.pv.is_null() {
+                    return;
+                }
+                let look = self.dock_cfg.look();
+                platform::set_accent(self.pv, look.material, look.abgr());
+            }
+            SetWindowPos(self.pv, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+            if SetWindowRgn(self.pv, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+        self.pv_canvas = Canvas::new(w, h);
+        self.pv_s = s;
+        self.pv_key = it.key.clone();
+        self.pv_hover = None;
+        self.pv_miss = 0;
+        self.pv_wins = wins
+            .iter()
+            .enumerate()
+            .map(|(k, &hwnd)| {
+                let (col, row) = (k as i32 % cols, k as i32 / cols);
+                let cell = [pad + col * (tw + gap), pad + row * (cell_h + gap), tw, cell_h];
+                let mut buf = [0u16; 256];
+                let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+                let mut title = String::from_utf16_lossy(&buf[..len]);
+                if title.is_empty() {
+                    title = it.exe.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                }
+                // Minimised windows have no live picture; those get a big icon instead.
+                let thumb = if unsafe { IsIconic(hwnd) } != 0 { 0 } else { register_thumb(self.pv, hwnd, pv_slot(cell, s)) };
+                PvWin { hwnd, title, thumb, cell }
+            })
+            .collect();
+        self.paint_preview();
+        unsafe {
+            ShowWindow(self.pv, SW_SHOWNOACTIVATE);
+            SetTimer(self.dock, 3, 150, None);
+        }
+        self.present_pv();
+    }
+
+    fn paint_preview(&mut self) {
+        if self.pv.is_null() {
+            return;
+        }
+        let (_, dpi) = primary_monitor();
+        let s = self.pv_s;
+        let px = |v: f32| (v * s).round() as i32;
+        let (_, _, mid) = self.ensure_fonts(dpi as f32 / 96.0, dpi);
+        let Some(mut scratch) = self.scratch.take() else { return };
+        let Some(mut cv) = self.pv_canvas.take() else {
+            self.scratch = Some(scratch);
+            return;
+        };
+        let d = &self.dock_cfg;
+        let light = d.light_text();
+        let ink: [u8; 3] = if light { [255, 255, 255] } else { [22, 24, 34] };
+        cv.clear();
+        let (w, h) = (cv.w, cv.h);
+        let radius = px(16.0);
+        if d.material == Material::Solid {
+            cv.rrect(0, 0, w, h, radius as f32, d.color, 255);
+        }
+        cv.ring(0, 0, w, h, radius as f32, s.max(1.0), ink, if light { 46 } else { 38 });
+        let (title_h, ic, close) = (px(PV_TITLE), px(16.0), px(PV_CLOSE));
+        for (k, win) in self.pv_wins.iter().enumerate() {
+            let [x, y, cw, ch] = win.cell;
+            let hot = self.pv_hover.map(|v| v.0) == Some(k);
+            cv.rrect(x, y, cw, ch, px(10.0) as f32, ink, if hot { 30 } else { 12 });
+            if let Some(Some(icon)) = self.icons.get(&self.pv_key) {
+                draw_icon(&mut cv, icon, x + px(8.0), y + (title_h - ic) / 2, ic, 255);
+            }
+            let tx = x + px(8.0) + ic + px(6.0);
+            let title = fit_text(&scratch, mid, &win.title, cw - (tx - x) - close - px(6.0));
+            draw_text(&mut cv, &mut scratch, mid, &title, tx, y + (title_h - px(16.0)) / 2, ink, 235);
+            let slot = pv_slot(win.cell, s);
+            cv.rrect(slot[0], slot[1], slot[2], slot[3], px(8.0) as f32, [0, 0, 0], 70);
+            if win.thumb == 0 {
+                if let Some(Some(icon)) = self.icons.get(&self.pv_key) {
+                    let big = px(48.0);
+                    draw_icon(&mut cv, icon, slot[0] + (slot[2] - big) / 2, slot[1] + (slot[3] - big) / 2, big, 150);
+                }
+            }
+            if hot {
+                let (bx, by) = (x + cw - close - px(4.0), y + (title_h - close) / 2);
+                let on_close = self.pv_hover == Some((k, true));
+                if on_close {
+                    cv.rrect(bx, by, close, close, px(8.0) as f32, [232, 17, 35], 235);
+                }
+                let (cx, cy, a) = (bx as f32 + close as f32 / 2.0, by as f32 + close as f32 / 2.0, 4.0 * s);
+                let col = if on_close { [255, 255, 255] } else { ink };
+                seg(&mut cv, (cx - a, cy - a), (cx + a, cy + a), 1.5 * s, col, 240);
+                seg(&mut cv, (cx - a, cy + a), (cx + a, cy - a), 1.5 * s, col, 240);
+            }
+        }
+        self.pv_canvas = Some(cv);
+        self.scratch = Some(scratch);
+    }
+
+    fn present_pv(&self) {
+        if let (Some(cv), false) = (&self.pv_canvas, self.pv.is_null()) {
+            unsafe {
+                let dc = GetDC(self.pv);
+                BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
+                ReleaseDC(self.pv, dc);
+            }
+        }
+    }
+
+    /// Which thumbnail (and whether its close button) is under a point of the popup.
+    fn pv_hit(&self, x: i32, y: i32) -> Option<(usize, bool)> {
+        let s = self.pv_s;
+        let px = |v: f32| (v * s).round() as i32;
+        let (title_h, close) = (px(PV_TITLE), px(PV_CLOSE));
+        self.pv_wins.iter().enumerate().find_map(|(k, win)| {
+            let [cx, cy, cw, ch] = win.cell;
+            if x < cx || x >= cx + cw || y < cy || y >= cy + ch {
+                return None;
+            }
+            let (bx, by) = (cx + cw - close - px(4.0), cy + (title_h - close) / 2);
+            Some((k, x >= bx && x < bx + close && y >= by && y < by + close))
+        })
+    }
+
+    fn pv_click(&mut self, k: usize, close: bool) {
+        let Some(hwnd) = self.pv_wins.get(k).map(|w| w.hwnd) else { return };
+        unsafe {
+            if close {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+        self.hide_preview();
     }
 
     fn present(&self) {
@@ -1138,9 +1594,10 @@ impl Engine {
             nid.hWnd = self.msg;
             nid.uID = 1;
             Shell_NotifyIconW(NIM_DELETE, &nid);
-            if let Some((a, b, _)) = self.fonts.take() {
+            if let Some((a, b, c, _)) = self.fonts.take() {
                 DeleteObject(a);
                 DeleteObject(b);
+                DeleteObject(c);
             }
         }
     }
@@ -1338,6 +1795,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if hover != e.hover {
                         e.hover = hover;
                         e.paint();
+                        e.on_hover_change();
                     }
                 });
                 return 0;
@@ -1345,10 +1803,17 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_MOUSELEAVE => {
                 with(|e| {
                     e.tracking = false;
+                    // Cancel a preview that has not opened yet; an open one closes by itself
+                    // once the mouse is away from both windows.
+                    KillTimer(e.dock, 2);
                     if e.hover.take().is_some() {
                         e.paint();
                     }
                 });
+                return 0;
+            }
+            WM_TIMER => {
+                with(|e| e.pv_timer(wp));
                 return 0;
             }
             WM_MOUSEWHEEL => {
@@ -1389,7 +1854,13 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         keybd_event(VK_LWIN as u8, 0, 0, 0);
                         keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
                     }
-                    Some(Hit::App(i)) => e.activate(i),
+                    Some(Hit::App(i)) => {
+                        e.hide_preview();
+                        e.activate(i);
+                    }
+                    // Windows' own shortcuts: quick settings (Win+A) and calendar (Win+N).
+                    Some(Hit::Chevron) => win_combo(b'A'),
+                    Some(Hit::Clock) => win_combo(b'N'),
                     None => {}
                 });
                 return 0;
@@ -1404,11 +1875,13 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     _ => None,
                 })
                 .flatten();
+                with(|e| e.hide_preview());
                 dock_menu(hwnd, target);
                 return 0;
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 with(|e| {
+                    e.hide_preview();
                     e.geom = None;
                     e.dirty = true;
                 });
@@ -1421,6 +1894,72 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         e.geom = None;
                     });
                 }
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                with(|e| {
+                    if let Some(cv) = &e.pv_canvas {
+                        BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                with(|e| {
+                    if !e.pv_tracking {
+                        let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        TrackMouseEvent(&mut t);
+                        e.pv_tracking = true;
+                    }
+                    let hit = e.pv_hit(x, y);
+                    if hit != e.pv_hover {
+                        e.pv_hover = hit;
+                        e.paint_preview();
+                        e.present_pv();
+                    }
+                });
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                with(|e| {
+                    e.pv_tracking = false;
+                    if e.pv_hover.take().is_some() {
+                        e.paint_preview();
+                        e.present_pv();
+                    }
+                });
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                with(|e| {
+                    if let Some((k, close)) = e.pv_hit(x, y) {
+                        e.pv_click(k, close);
+                    }
+                });
+                return 0;
+            }
+            // Middle-click closes a window, like the Windows taskbar.
+            WM_MBUTTONUP => {
+                with(|e| {
+                    if let Some((k, _)) = e.pv_hit(x, y) {
+                        e.pv_click(k, true);
+                    }
+                });
                 return 0;
             }
             _ => {}
@@ -1578,7 +2117,7 @@ pub fn run() {
         std::panic::set_hook(Box::new(|_| platform::release_taskbar()));
 
         let hinst = GetModuleHandleW(null());
-        let procs: [(&str, WNDPROC); 2] = [("TaskbarStudioMsg", Some(msg_proc)), ("TaskbarStudioDock", Some(dock_proc))];
+        let procs: [(&str, WNDPROC); 3] = [("TaskbarStudioMsg", Some(msg_proc)), ("TaskbarStudioDock", Some(dock_proc)), ("TaskbarStudioPreview", Some(pv_proc))];
         for (name, proc_) in procs {
             let class = WNDCLASSW {
                 style: 0,

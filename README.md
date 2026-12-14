@@ -14,6 +14,8 @@ Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 ## Dock features
 - **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
 - **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.
+- **Hover previews:** rest the mouse on a running app's icon for a moment to see live thumbnails of its windows. Click one to switch to it, click the x or middle-click to close it. Windows' own compositor (DWM) draws the thumbnails, so there is no screen capturing and almost no memory cost; the popup only exists while open. Minimized windows show their icon instead of a picture.
+- **Clock card and ^ button:** the clock and date sit in a rounded card on the right. Clicking the clock opens the Windows calendar (Win+N), clicking ^ opens quick settings (Win+A). Both can be switched off on the Dock page.
 - **File Shelf:** drop files on the dock, click the folder to open them, right-click to remove.
 - **13 dock themes:** Lucent Obsidian, Liquid Glass, iOS Glass, Midnight, Black, White, Clear, Graphite, Stone, Sand, Ocean, Forest, Rose.
 
@@ -60,4 +62,6 @@ Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also und
 5. Windows theme: enable, Title bars Dark, Backdrop Mica, Apply. Open File Explorer.
 6. Restart Explorer from Task Manager: the dock and taskbar state return within a second.
 7. Music buttons, scroll over an app that is playing sound, drop a file on the shelf.
-8. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.
+8. Rest the mouse on an app with two windows open: a preview appears after about a third of a second. Move onto it, click a thumbnail (switches), click its x (closes), move away (it disappears).
+9. Click the clock card (calendar opens) and the ^ button (quick settings opens).
+10. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.

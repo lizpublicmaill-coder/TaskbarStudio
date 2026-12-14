@@ -300,7 +300,11 @@ impl Studio {
                 ui.checkbox(&mut w.music, "Music buttons");
                 ui.checkbox(&mut w.shelf, "File Shelf");
             });
-            hint(ui, "Music buttons send the media keys. Drop files on the shelf, click it to open them, right-click to remove. Scroll over a running app's icon to change only that app's volume.");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut w.tray, "Quick settings button (^)");
+                ui.checkbox(&mut w.previews, "Hover previews");
+            });
+            hint(ui, "Hover previews show live thumbnails of an app's windows; click one to switch, middle-click or the x to close it. The ^ button opens Windows quick settings, the clock opens the calendar. Music buttons send the media keys. Drop files on the shelf, click it to open them, right-click to remove. Scroll over a running app's icon to change only that app's volume.");
         });
         card(ui, "Pinned apps", "Pinned apps stay on the dock when closed.", |ui| {
             let mut remove = None;
@@ -628,7 +632,7 @@ fn slider(ui: &mut egui::Ui, label: &str, value: &mut u8, range: std::ops::Range
 }
 
 fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
-    let (w, h) = (rect.width().min(430.0), 50.0);
+    let (w, h) = (rect.width().min(500.0), 50.0);
     let top = d.edge == Edge::Top;
     let y = if top { rect.top() + 36.0 } else { rect.bottom() - h - 10.0 };
     let pill = Rect::from_min_size(pos2(rect.center().x - w / 2.0, y), vec2(w, h));
@@ -648,14 +652,40 @@ fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
         painter.rect_filled(Rect::from_min_size(pos2(x, y + 15.0), Vec2::splat(20.0)), 5.0, Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
     }
     painter.rect_filled(Rect::from_min_size(pos2(x + 6.0, y + 40.0), vec2(8.0, 3.0)), 1.5, accent);
-    let mut x = pill.right() - 14.0;
-    for (value, label) in [("12%", "CPU"), ("34%", "RAM"), ("12:34", "Sat, Dec 12")] {
-        if (label == "CPU" && !d.widgets.cpu) || (label == "RAM" && !d.widgets.memory) || (value == "12:34" && !d.widgets.clock) {
-            continue;
+    // Right side, like the real dock: "^" button, then the clock card.
+    let mut x = pill.right() - 10.0;
+    let card = |x: f32, w: f32| Rect::from_min_size(pos2(x - w, y + 5.0), vec2(w, h - 10.0));
+    let mut cards: Vec<(&str, &str, f32)> = Vec::new();
+    if d.widgets.clock || d.widgets.date {
+        cards.push((if d.widgets.clock { "12:34" } else { "12/15/2026" }, if d.widgets.clock && d.widgets.date { "12/15/2026" } else { "" }, 78.0));
+    }
+    if d.widgets.memory {
+        cards.push(("34%", "RAM", 46.0));
+    }
+    if d.widgets.cpu {
+        cards.push(("12%", "CPU", 46.0));
+    }
+    for (value, label, cw) in cards {
+        let r = card(x, cw);
+        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.06));
+        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), egui::StrokeKind::Inside);
+        let cx = r.center().x;
+        if label.is_empty() {
+            painter.text(pos2(cx, r.center().y), Align2::CENTER_CENTER, value, FontId::proportional(13.0), ink);
+        } else {
+            painter.text(pos2(cx, r.center().y - 7.0), Align2::CENTER_CENTER, value, FontId::proportional(13.0), ink);
+            painter.text(pos2(cx, r.center().y + 8.0), Align2::CENTER_CENTER, label, FontId::proportional(9.0), ink.gamma_multiply(0.6));
         }
-        painter.text(pos2(x, y + 15.0), Align2::RIGHT_CENTER, value, FontId::proportional(13.0), ink);
-        painter.text(pos2(x, y + 33.0), Align2::RIGHT_CENTER, if value == "12:34" && !d.widgets.date { "" } else { label }, FontId::proportional(10.0), ink.gamma_multiply(0.6));
-        x -= 62.0;
+        x -= cw + 6.0;
+    }
+    if d.widgets.tray {
+        let r = card(x, h - 10.0);
+        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.06));
+        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), egui::StrokeKind::Inside);
+        let c = r.center() + vec2(0.0, 1.0);
+        let st = Stroke::new(1.6, ink.gamma_multiply(0.9));
+        painter.line_segment([c + vec2(-5.0, 2.5), c + vec2(0.0, -2.5)], st);
+        painter.line_segment([c + vec2(0.0, -2.5), c + vec2(5.0, 2.5)], st);
     }
     if !d.enabled {
         painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, "Dock is off", FontId::proportional(12.0), Color32::WHITE);
