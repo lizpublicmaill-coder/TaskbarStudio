@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, Unho
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, keybd_event};
 use windows_sys::Win32::UI::Shell::*;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_THEME: u32 = WM_APP + 1;
@@ -152,6 +153,28 @@ fn coverage(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let (qx, qy) = ((x - cx).abs() - (hw - r), (y - cy).abs() - (hh - r));
     let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
     (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Filled triangle, anti-aliased by 4x4 supersampling.
+fn tri(cv: &mut Canvas, p: [(f32, f32); 3], rgb: [u8; 3]) {
+    let (min_x, max_x) = (p.iter().map(|q| q.0).fold(f32::MAX, f32::min).floor() as i32, p.iter().map(|q| q.0).fold(f32::MIN, f32::max).ceil() as i32);
+    let (min_y, max_y) = (p.iter().map(|q| q.1).fold(f32::MAX, f32::min).floor() as i32, p.iter().map(|q| q.1).fold(f32::MIN, f32::max).ceil() as i32);
+    let side = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let mut hit = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let q = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                    let (a, b, c) = (side(p[0], p[1], q), side(p[1], p[2], q), side(p[2], p[0], q));
+                    if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) {
+                        hit += 1;
+                    }
+                }
+            }
+            cv.blend(x, y, rgb, hit * 255 / 16);
+        }
+    }
 }
 
 fn text_w(scratch: &Canvas, font: HFONT, s: &str) -> i32 {
@@ -301,6 +324,8 @@ struct Item {
 enum Hit {
     Start,
     App(usize),
+    Shelf,
+    Media(u8),
 }
 
 #[derive(Default)]
@@ -343,6 +368,8 @@ struct Engine {
     shown: bool,
     bar_registered: bool,
     bar_sig: (i32, i32, i32, i32, bool),
+    shelf: Vec<String>,
+    note: Option<(String, u32, Instant)>,
     // window theming
     themed: HashMap<isize, Orig>,
     pids: HashMap<u32, String>,
@@ -381,6 +408,8 @@ impl Engine {
             shown: true,
             bar_registered: false,
             bar_sig: (0, 0, 0, 0, false),
+            shelf: Vec::new(),
+            note: None,
             themed: HashMap::new(),
             pids: HashMap::new(),
         }
@@ -496,7 +525,7 @@ impl Engine {
         }
         unsafe {
             self.dock = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
                 wide("TaskbarStudioDock").as_ptr(),
                 wide("Taskbar Studio dock").as_ptr(),
                 WS_POPUP,
@@ -634,6 +663,9 @@ impl Engine {
         }
         self.blocks = self.widget_blocks();
 
+        if self.note.as_ref().is_some_and(|n| n.2.elapsed() > Duration::from_millis(1500)) {
+            self.note = None;
+        }
         let tasks = running_windows();
         let fg_root = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
         let mut items: Vec<Item> = self
@@ -675,10 +707,12 @@ impl Engine {
             }
         }
         let sig = format!(
-            "{}|{:?}|{}",
+            "{}|{:?}|{}|{:?}|{}",
             items.iter().map(|i| format!("{}:{}:{}", i.key, i.hwnds.len(), i.active)).collect::<Vec<_>>().join(","),
             self.blocks,
-            self.dock_cfg.edge as u8
+            self.dock_cfg.edge as u8,
+            self.note.as_ref().map(|n| (&n.0, n.1)),
+            self.shelf.len()
         );
         self.items = items;
         if sig != self.sig || self.dirty || self.geom.is_none() {
@@ -767,7 +801,10 @@ impl Engine {
         let widths: Vec<i32> = self.blocks.iter().map(|(v, l)| text_w(&scratch, big, v).max(text_w(&scratch, small, l))).collect();
         let cells_w = cell * (1 + self.items.len() as i32);
         let widgets_w = if widths.is_empty() { 0 } else { gap + widths.iter().map(|w| w + gap).sum::<i32>() };
-        let (w, h) = (pad + cells_w + widgets_w + pad - if widths.is_empty() { 0 } else { gap }, u + 2 * pad);
+        let mw = px(28.0);
+        let shelf_w = if d.widgets.shelf { cell } else { 0 };
+        let music_w = if d.widgets.music { 3 * mw } else { 0 };
+        let (w, h) = (pad + cells_w + shelf_w + music_w + widgets_w + pad - if widths.is_empty() { 0 } else { gap }, u + 2 * pad);
         let margin = px(8.0);
         let mon_w = mon.right - mon.left;
         let x = mon.left + (mon_w - w) / 2;
@@ -825,8 +862,56 @@ impl Engine {
                 let (dw, dh) = (if it.active { px(14.0) } else { px(5.0) }, px(3.0).max(2));
                 cv.rrect(cx + (cell - dw) / 2, pad + u + (pad - dh) / 2 + 1, dw, dh, dh as f32 / 2.0, d.accent, 255);
             }
+            if let Some((key, pct, _)) = &self.note {
+                if *key == it.key {
+                    let label = format!("{pct}%");
+                    let tw = text_w(&scratch, small, &label);
+                    let (bw, bh) = (tw + px(10.0), px(16.0));
+                    cv.rrect(cx + (cell - bw) / 2, pad + (u - bh) / 2, bw, bh, bh as f32 / 2.0, [0, 0, 0], 200);
+                    draw_text(&mut cv, &mut scratch, small, &label, cx + (cell - tw) / 2, pad + (u - px(13.0)) / 2, [255, 255, 255], 255);
+                }
+            }
             self.hits.push(([cx, 0, cx + cell, h], Hit::App(i)));
             cx += cell;
+        }
+        if d.widgets.shelf {
+            if self.hover == Some(Hit::Shelf) {
+                hover_bg(&mut cv, cx);
+            }
+            // A small folder: tab and body.
+            let (fw, fh) = (u * 62 / 100, u * 46 / 100);
+            let (fx, fy) = (cx + (cell - fw) / 2, pad + (u - fh) / 2 + px(2.0));
+            cv.rrect(fx, fy - px(3.0), fw * 2 / 5, px(6.0), px(2.0) as f32, d.accent, 200);
+            cv.rrect(fx, fy, fw, fh, px(3.0) as f32, d.accent, 255);
+            if !self.shelf.is_empty() {
+                let label = self.shelf.len().min(99).to_string();
+                let tw = text_w(&scratch, small, &label);
+                draw_text(&mut cv, &mut scratch, small, &label, fx + (fw - tw) / 2, fy + (fh - px(13.0)) / 2, if d.accent.iter().map(|&c| c as u32).sum::<u32>() > 450 { [20, 22, 30] } else { [255, 255, 255] }, 255);
+            }
+            self.hits.push(([cx, 0, cx + cell, h], Hit::Shelf));
+            cx += cell;
+        }
+        if d.widgets.music {
+            let g = px(6.0) as f32;
+            for k in 0..3u8 {
+                if self.hover == Some(Hit::Media(k)) {
+                    cv.rrect(cx, pad / 2, mw, h - pad, px(10.0) as f32, ink, 30);
+                }
+                let (gx, gy) = (cx as f32 + mw as f32 / 2.0, h as f32 / 2.0);
+                match k {
+                    0 => {
+                        cv.rrect((gx - g) as i32 - 1, (gy - g) as i32, px(2.0).max(2), (2.0 * g) as i32, 0.0, ink, 255);
+                        tri(&mut cv, [(gx + g, gy - g), (gx + g, gy + g), (gx - g + 3.0, gy)], ink);
+                    }
+                    1 => tri(&mut cv, [(gx - g + 1.0, gy - g - 1.0), (gx - g + 1.0, gy + g + 1.0), (gx + g + 2.0, gy)], ink),
+                    _ => {
+                        cv.rrect((gx + g) as i32 - 1, (gy - g) as i32, px(2.0).max(2), (2.0 * g) as i32, 0.0, ink, 255);
+                        tri(&mut cv, [(gx - g, gy - g), (gx - g, gy + g), (gx + g - 3.0, gy)], ink);
+                    }
+                }
+                self.hits.push(([cx, 0, cx + mw, h], Hit::Media(k)));
+                cx += mw;
+            }
         }
         if !self.blocks.is_empty() {
             cv.rrect(cx + gap / 2, pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
@@ -879,6 +964,39 @@ impl Engine {
             }
             SetForegroundWindow(target);
         }
+    }
+
+    /// Mouse wheel over a running app: change that app's volume only.
+    fn wheel(&mut self, x: i32, y: i32, delta: i32) {
+        let Some(Hit::App(i)) = self.hit_at(x, y) else { return };
+        let Some(it) = self.items.get(i) else { return };
+        if it.hwnds.is_empty() || it.key.starts_with("uwp:") {
+            return;
+        }
+        let step = (delta / 120).clamp(-3, 3) * 5;
+        if step == 0 {
+            return;
+        }
+        if let Some(pct) = crate::volume::adjust(&it.exe, step, exe_path) {
+            self.note = Some((it.key.clone(), pct, Instant::now()));
+            self.dirty = true;
+            self.paint();
+        }
+    }
+
+    fn add_to_shelf(&mut self, files: Vec<String>) {
+        for f in files {
+            if !self.shelf.iter().any(|s| s.eq_ignore_ascii_case(&f)) && self.shelf.len() < 50 {
+                self.shelf.push(f);
+            }
+        }
+        self.save_shelf();
+        self.dirty = true;
+        self.paint();
+    }
+
+    fn save_shelf(&self) {
+        let _ = write_json(&data_dir().join("shelf.json"), &self.shelf);
     }
 
     // ------------------------------------------------------ window theme
@@ -1048,7 +1166,7 @@ fn dwm_get(h: HWND, attr: u32) -> Option<u32> {
     (unsafe { DwmGetWindowAttribute(h, attr as _, (&mut value as *mut u32).cast(), 4) } >= 0).then_some(value)
 }
 
-fn exe_path(pid: u32) -> Option<String> {
+pub(crate) fn exe_path(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -1233,8 +1351,40 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 });
                 return 0;
             }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x, y };
+                ScreenToClient(hwnd, &mut p);
+                let delta = (wp >> 16) as i16 as i32;
+                with(|e| e.wheel(p.x, p.y, delta));
+                return 0;
+            }
+            WM_DROPFILES => {
+                let drop = wp as HDROP;
+                let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+                let mut files = Vec::new();
+                for i in 0..count {
+                    let len = DragQueryFileW(drop, i, null_mut(), 0) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32);
+                    files.push(String::from_utf16_lossy(&buf[..len]));
+                }
+                DragFinish(drop);
+                with(|e| e.add_to_shelf(files));
+                return 0;
+            }
             WM_LBUTTONUP => {
+                if with(|e| e.hit_at(x, y)).flatten() == Some(Hit::Shelf) {
+                    shelf_menu(hwnd, false);
+                    return 0;
+                }
                 with(|e| match e.hit_at(x, y) {
+                    Some(Hit::Media(k)) => {
+                        // Previous, play/pause, next: the same keys a keyboard sends.
+                        let key = [0xB1u8, 0xB3, 0xB0][k as usize % 3];
+                        keybd_event(key, 0, 0, 0);
+                        keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    Some(Hit::Shelf) => {}
                     Some(Hit::Start) => {
                         keybd_event(VK_LWIN as u8, 0, 0, 0);
                         keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
@@ -1245,6 +1395,10 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             WM_RBUTTONUP => {
+                if with(|e| e.hit_at(x, y)).flatten() == Some(Hit::Shelf) {
+                    shelf_menu(hwnd, true);
+                    return 0;
+                }
                 let target = with(|e| match e.hit_at(x, y) {
                     Some(Hit::App(i)) => e.items.get(i).cloned(),
                     _ => None,
@@ -1305,6 +1459,46 @@ fn menu(owner: HWND, entries: &[(u32, &str)], top: bool) -> u32 {
         PostMessageW(owner, WM_NULL, 0, 0);
         DestroyMenu(m);
         cmd as u32
+    }
+}
+
+/// Click: open a shelved file. Right-click: remove one (or clear the shelf).
+fn shelf_menu(owner: HWND, remove: bool) {
+    let files = with(|e| e.shelf.clone()).unwrap_or_default();
+    let top = with(|e| e.dock_cfg.edge == Edge::Top).unwrap_or(false);
+    let label = |p: &String| p.rsplit(['\\', '/']).next().unwrap_or(p).replace('&', "&&");
+    let names: Vec<String> = files.iter().take(30).map(|p| if remove { format!("Remove: {}", label(p)) } else { label(p) }).collect();
+    let mut entries: Vec<(u32, &str)> = names.iter().enumerate().map(|(i, n)| (100 + i as u32, n.as_str())).collect();
+    if files.is_empty() {
+        entries.push((1, "Drop files on the shelf to keep them here"));
+    } else {
+        entries.extend([(0, ""), (2, "Clear shelf")]);
+    }
+    match menu(owner, &entries, top) {
+        c if c >= 100 => {
+            let at = (c - 100) as usize;
+            if remove {
+                with(|e| {
+                    if at < e.shelf.len() {
+                        e.shelf.remove(at);
+                        e.save_shelf();
+                        e.dirty = true;
+                        e.paint();
+                    }
+                });
+            } else if let Some(path) = files.get(at) {
+                platform::open(path);
+            }
+        }
+        2 => {
+            with(|e| {
+                e.shelf.clear();
+                e.save_shelf();
+                e.dirty = true;
+                e.paint();
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1371,6 +1565,7 @@ pub fn run() {
     unsafe {
         // Sharp rendering and correct pixel coordinates on high-DPI screens.
         SetProcessDpiAwarenessContext(-4isize as *mut c_void);
+        let _ = windows_sys::Win32::System::Com::CoInitializeEx(null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
         let mutex = CreateMutexW(null(), 0, wide(platform::MUTEX).as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             return;
@@ -1411,6 +1606,7 @@ pub fn run() {
                 .map(|(lo, hi)| SetWinEventHook(lo, hi, null_mut(), Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
                 .filter(|h| !h.is_null())
                 .collect();
+            e.shelf = read_json(&data_dir().join("shelf.json")).unwrap_or_default();
             e.tray(NIM_ADD);
             e.reload(true);
         });

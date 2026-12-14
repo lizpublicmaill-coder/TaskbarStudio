@@ -296,6 +296,11 @@ impl Studio {
                 ui.checkbox(&mut w.clock24, "24-hour clock");
                 ui.checkbox(&mut w.seconds, "Seconds");
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut w.music, "Music buttons");
+                ui.checkbox(&mut w.shelf, "File Shelf");
+            });
+            hint(ui, "Music buttons send the media keys. Drop files on the shelf, click it to open them, right-click to remove. Scroll over a running app's icon to change only that app's volume.");
         });
         card(ui, "Pinned apps", "Pinned apps stay on the dock when closed.", |ui| {
             let mut remove = None;

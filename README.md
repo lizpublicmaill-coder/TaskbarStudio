@@ -11,6 +11,17 @@ rights, no injection into Explorer, no system files touched.
 
 Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 
+## Dock features
+- **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
+- **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.
+- **File Shelf:** drop files on the dock, click the folder to open them, right-click to remove.
+- **13 dock themes:** Lucent Obsidian, Liquid Glass, iOS Glass, Midnight, Black, White, Clear, Graphite, Stone, Sand, Ocean, Forest, Rose.
+
+Inspired by the feature set of [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian) (MIT, by Ayoub-Yone).
+No code was copied; this is a separate, much smaller program. Not included: now-playing title and lyrics,
+weather, calendar, search, clipboard history, tray icons on the bar. It installs no keyboard or mouse hooks,
+makes no network connections and has no auto-update.
+
 ## Why it is light
 Two modes in one exe:
 - **Helper** (`--background`): plain Win32 + a tiny software renderer. No GPU, no UI toolkit. It runs the
@@ -48,4 +59,5 @@ Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also und
 4. Style "Liquid Glass": is the background blurred, flat, or black? (please report)
 5. Windows theme: enable, Title bars Dark, Backdrop Mica, Apply. Open File Explorer.
 6. Restart Explorer from Task Manager: the dock and taskbar state return within a second.
-7. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.
+7. Music buttons, scroll over an app that is playing sound, drop a file on the shelf.
+8. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.

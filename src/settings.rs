@@ -197,11 +197,15 @@ pub struct Widgets {
     pub battery: bool,
     pub seconds: bool,
     pub clock24: bool,
+    /// Previous / play-pause / next buttons (media keys).
+    pub music: bool,
+    /// A spot to drop files for quick access.
+    pub shelf: bool,
 }
 
 impl Default for Widgets {
     fn default() -> Self {
-        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true }
+        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true }
     }
 }
 
@@ -280,7 +284,7 @@ impl Dock {
     }
 }
 
-pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 7] {
+pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 13] {
     [
         ("Lucent Obsidian", Material::Acrylic, [6, 7, 12], 62),
         ("Liquid Glass", Material::Acrylic, [120, 130, 170], 22),
@@ -289,6 +293,12 @@ pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 7] {
         ("Black", Material::Solid, [12, 12, 14], 100),
         ("White", Material::Solid, [244, 245, 250], 100),
         ("Clear", Material::Clear, [0, 0, 0], 0),
+        ("Graphite", Material::Acrylic, [40, 42, 48], 70),
+        ("Stone", Material::Solid, [58, 56, 52], 100),
+        ("Sand", Material::Solid, [226, 214, 190], 100),
+        ("Ocean", Material::Acrylic, [20, 60, 90], 60),
+        ("Forest", Material::Acrylic, [18, 50, 36], 62),
+        ("Rose", Material::Acrylic, [90, 30, 56], 55),
     ]
 }
 
