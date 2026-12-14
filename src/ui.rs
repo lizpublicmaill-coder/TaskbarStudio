@@ -326,6 +326,11 @@ impl Studio {
         let (n, t) = (&mut p.native, &mut p.theme);
         card(ui, "Windows theme", "Styles the frames of other apps: File Explorer, Settings, Notepad and more.", |ui| {
             ui.checkbox(&mut t.enabled, "Theme my windows");
+            if ui.button("Lucent Obsidian preset").on_hover_text("Dark glass frames with an Acrylic backdrop").clicked() {
+                let exclude = std::mem::take(&mut t.exclude);
+                *t = WinTheme { exclude, ..WinTheme::lucent_obsidian() };
+                (n.light_apps, n.light_system, n.mode_set) = (false, false, true);
+            }
             hint(ui, "Runs in the background helper. Apps with their own custom title bar (many browsers and chat apps) are not affected. Windows running as administrator cannot be changed.");
         });
         card(ui, "Color mode", "The same switch as Settings > Personalization > Colors. File Explorer and most apps follow it.", |ui| {

@@ -280,8 +280,9 @@ impl Dock {
     }
 }
 
-pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 6] {
+pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 7] {
     [
+        ("Lucent Obsidian", Material::Acrylic, [6, 7, 12], 62),
         ("Liquid Glass", Material::Acrylic, [120, 130, 170], 22),
         ("iOS Glass", Material::Blur, [40, 42, 60], 38),
         ("Midnight", Material::Acrylic, [14, 16, 36], 78),
@@ -348,6 +349,20 @@ impl Default for WinTheme {
 }
 
 impl WinTheme {
+    /// Dark glass: dark title bars, near-black frames, Acrylic backdrop, rounded corners.
+    pub fn lucent_obsidian() -> Self {
+        Self {
+            enabled: true,
+            backdrop: Backdrop::Acrylic,
+            titlebar: TitleBar::Dark,
+            corners: Corners::Round,
+            tint_titles: true,
+            color: [10, 11, 16],
+            exclude: String::new(),
+        }
+    }
+
+
     pub fn active(&self) -> bool {
         self.enabled
             && (self.backdrop != Backdrop::Leave
@@ -486,8 +501,11 @@ mod tests {
     #[test]
     fn dock_and_theme_rules() {
         assert!(Dock::default().light_text());
+        let mut o = Dock::default();
+        o.apply_style(0);
+        assert!(o.light_text() && WinTheme::lucent_obsidian().active());
         let mut d = Dock::default();
-        d.apply_style(4);
+        d.apply_style(5);
         assert!(!d.light_text());
         let t = WinTheme { enabled: true, exclude: "Game.exe; obs64.EXE".into(), tint_titles: true, ..Default::default() };
         assert!(t.active() && t.excluded(r"C:\x\game.exe") && t.excluded("OBS64.exe") && !t.excluded("explorer.exe"));
