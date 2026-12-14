@@ -14,6 +14,7 @@ Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 ## Dock features
 - **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
 - **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.
+- **Windows taskbar: keep, auto-hide or hide.** "Keep it visible" leaves the real taskbar untouched and floats the dock just above it (like Lucent Obsidian). Auto-hide and Hide completely replace it; it always comes back when you exit.
 - **Hover previews:** rest the mouse on a running app's icon for a moment to see live thumbnails of its windows. Click one to switch to it, click the x or middle-click to close it. Windows' own compositor (DWM) draws the thumbnails, so there is no screen capturing and almost no memory cost; the popup only exists while open. Minimized windows show their icon instead of a picture.
 - **Clock card and ^ button:** the clock and date sit in a rounded card on the right. Clicking the clock opens the Windows calendar (Win+N), clicking ^ opens quick settings (Win+A). Both can be switched off on the Dock page.
 - **File Shelf:** drop files on the dock, click the folder to open them, right-click to remove.

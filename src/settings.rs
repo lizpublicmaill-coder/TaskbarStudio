@@ -185,6 +185,8 @@ pub enum TaskbarMode {
     #[default]
     AutoHide,
     Hide,
+    /// Leave the Windows taskbar alone; the dock floats above it.
+    Keep,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]

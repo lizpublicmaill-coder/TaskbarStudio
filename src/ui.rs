@@ -73,7 +73,7 @@ impl Studio {
             return;
         }
         let helper = p.effects.active() || p.dock.enabled || p.theme.active();
-        self.status = platform::apply(&p.native, &p.effects, self.cfg.autostart, helper, p.dock.enabled).message("Applied.");
+        self.status = platform::apply(&p.native, &p.effects, self.cfg.autostart, helper, p.dock.enabled && p.dock.taskbar != TaskbarMode::Keep).message("Applied.");
     }
 
     fn restore(&mut self) {
@@ -278,10 +278,11 @@ impl Studio {
             });
             ui.checkbox(&mut d.reserve, "Keep maximized windows from covering the dock");
         });
-        card(ui, "Windows taskbar", "It is hidden while the dock runs and comes back when you exit.", |ui| {
+        card(ui, "Windows taskbar", "Hidden or kept; it is always restored when you exit.", |ui| {
+            ui.selectable_value(&mut d.taskbar, TaskbarMode::Keep, "Keep it visible (the dock floats above it)");
             ui.selectable_value(&mut d.taskbar, TaskbarMode::AutoHide, "Auto-hide (safe)");
             ui.selectable_value(&mut d.taskbar, TaskbarMode::Hide, "Hide completely (also hides the system tray)");
-            hint(ui, "With auto-hide, pointing at the screen edge can bring the taskbar over the dock. Choose Hide completely or move the dock to the other edge.");
+            hint(ui, "Keep: both bars show, like Lucent Obsidian, and the dock sits above the Windows taskbar. Auto-hide: pointing at the screen edge can bring the taskbar over the dock; choose Hide completely or move the dock to the other edge.");
         });
         let w = &mut d.widgets;
         card(ui, "Widgets", "Built-in, no accounts or internet needed.", |ui| {

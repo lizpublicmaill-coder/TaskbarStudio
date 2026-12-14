@@ -468,6 +468,7 @@ struct Engine {
     shown: bool,
     bar_registered: bool,
     bar_sig: (i32, i32, i32, i32, bool),
+    last_tb: i32,
     shelf: Vec<String>,
     note: Option<(String, u32, Instant)>,
     // hover preview
@@ -517,6 +518,7 @@ impl Engine {
             shown: true,
             bar_registered: false,
             bar_sig: (0, 0, 0, 0, false),
+            last_tb: 0,
             shelf: Vec::new(),
             note: None,
             pv: null_mut(),
@@ -582,7 +584,18 @@ impl Engine {
         self.reload(false);
         platform::tick_effects(&self.effects, &mut self.flags);
         if self.dock_cfg.enabled && !self.dock.is_null() {
-            self.hold_taskbar();
+            if self.dock_cfg.taskbar == TaskbarMode::Keep {
+                // Follow the Windows taskbar if its size or place changes.
+                let tb = taskbar_top(primary_monitor().0);
+                if tb != self.last_tb {
+                    self.last_tb = tb;
+                    self.geom = None;
+                }
+                // Put the Windows taskbar back exactly as it was, if we had touched it.
+                self.release_taskbar();
+            } else {
+                self.hold_taskbar();
+            }
             self.refresh();
             self.fullscreen_check();
         }
@@ -948,7 +961,12 @@ impl Engine {
         let margin = px(8.0);
         let mon_w = mon.right - mon.left;
         let x = mon.left + (mon_w - w) / 2;
-        let y = if d.edge == Edge::Top { mon.top + margin } else { mon.bottom - margin - h };
+        // With the Windows taskbar kept, the dock floats just above it.
+        let mut area = mon;
+        if d.taskbar == TaskbarMode::Keep && d.edge == Edge::Bottom {
+            area.bottom = taskbar_top(mon);
+        }
+        let y = if d.edge == Edge::Top { mon.top + margin } else { area.bottom - margin - h };
         let radius = px(d.radius as f32).min(h / 2);
         let want = (x, y, w, h, radius);
         if self.geom != Some(want) || self.canvas.as_ref().is_none_or(|c| c.w != w || c.h != h) {
@@ -961,7 +979,7 @@ impl Engine {
                     DeleteObject(region);
                 }
             }
-            self.reserve_space(mon, h + 2 * margin);
+            self.reserve_space(area, h + 2 * margin);
         }
         let Some(mut cv) = self.canvas.take() else {
             self.scratch = Some(scratch);
@@ -1634,6 +1652,20 @@ pub(crate) fn exe_path(pid: u32) -> Option<String> {
         let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(process);
         ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Top edge of the Windows taskbar when it sits along the bottom of the monitor, else the monitor bottom.
+fn taskbar_top(mon: RECT) -> i32 {
+    unsafe {
+        let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        if tb.is_null() || IsWindowVisible(tb) == 0 {
+            return mon.bottom;
+        }
+        let mut r: RECT = zeroed();
+        GetWindowRect(tb, &mut r);
+        let mid = (mon.top + mon.bottom) / 2;
+        if r.top > mid && r.top < mon.bottom && r.left < mon.right && r.right > mon.left { r.top } else { mon.bottom }
     }
 }
 
