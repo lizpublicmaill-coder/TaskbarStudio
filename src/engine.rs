@@ -973,7 +973,8 @@ impl Engine {
             self.geom = Some(want);
             self.canvas = Canvas::new(w, h);
             unsafe {
-                SetWindowPos(self.dock, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                // The window is created hidden; this is what makes it appear.
+                SetWindowPos(self.dock, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | if self.shown { SWP_SHOWWINDOW } else { 0 });
                 let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
                 if SetWindowRgn(self.dock, region, 1) == 0 {
                     DeleteObject(region);
