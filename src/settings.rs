@@ -140,6 +140,7 @@ impl Effects {
 }
 
 /// Built-in looks. They change effects only, never Windows settings.
+#[cfg(test)]
 pub fn styles() -> [(&'static str, Effects); 6] {
     let base = Effects::default();
     [
@@ -211,11 +212,13 @@ pub struct Widgets {
     pub desktop: bool,
     /// Task-view button (Win+Tab).
     pub taskview: bool,
+    /// Task Manager button next to Start.
+    pub taskmgr: bool,
 }
 
 impl Default for Widgets {
     fn default() -> Self {
-        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true, tray: true, previews: true, desktop: true, taskview: false }
+        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true, tray: true, previews: true, desktop: true, taskview: false, taskmgr: true }
     }
 }
 
@@ -251,6 +254,8 @@ pub struct Dock {
     pub bounce: bool,
     /// Name tag above the icon under the mouse.
     pub labels: bool,
+    /// Optional .ico or program whose icon replaces the Start tile.
+    pub start_icon: String,
 }
 
 impl Default for Dock {
@@ -272,6 +277,7 @@ impl Default for Dock {
             magnify: 150,
             bounce: true,
             labels: true,
+            start_icon: String::new(),
         }
     }
 }

@@ -19,6 +19,11 @@ Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 - **Simpler app:** only Dock, Widgets, Windows theme, Profiles and General. The old taskbar tweaks (size, position, colors, behavior) are gone from the interface and are never applied.
 - **Drawing:** the dock is now a blur window with a transparent picture window on top (per-pixel alpha), which is what lets icons grow past the edge of the pill.
 
+## Also in this version
+- Icons have a soft shadow and are drawn from large source icons.
+- Drag a program (.exe) or shortcut (.lnk) onto the dock's apps to pin it; drop other files on the folder (shelf).
+- **Ctrl+Alt+Shift+R** gives the Windows taskbar back and stops the helper at any time.
+
 ## Dock features
 - **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
 - **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.

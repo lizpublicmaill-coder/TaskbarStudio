@@ -47,7 +47,7 @@ unsafe fn slot(obj: *mut c_void, n: usize) -> *const c_void {
 }
 
 /// Resolve one shortcut with the documented IShellLinkW / IPersistFile interfaces.
-fn read_link(path: &std::path::Path) -> Option<Pin> {
+pub fn resolve(path: &std::path::Path) -> Option<Pin> {
     unsafe {
         let mut link: *mut c_void = null_mut();
         if CoCreateInstance(&CLSID_SHELL_LINK, null_mut(), CLSCTX_INPROC_SERVER, &IID_SHELL_LINK_W, &mut link) < 0 || link.is_null() {
@@ -152,7 +152,7 @@ pub fn read() -> Vec<Pin> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|p| read_link(&p))
+        .filter_map(|p| resolve(&p))
         .collect();
     let blob = favorites();
     // Shortcuts the order list names come first, by where they appear; the rest follow by name.

@@ -138,6 +138,9 @@ impl Studio {
                 }
             });
         });
+        card(ui, "Start button", "Use your own picture: an .ico file, or any program or shortcut whose icon you like. Empty keeps the four squares.", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut d.start_icon).hint_text(r"C:\Pictures\start.ico").desired_width(380.0));
+        });
         card(ui, "Look", "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, (name, _, color, _)) in dock_styles().iter().enumerate() {
@@ -240,6 +243,9 @@ impl Studio {
             });
             row(ui, "Quick settings (^)", "Wi-Fi, volume and brightness (Win+A).", |ui| {
                 switch(ui, &mut w.tray);
+            });
+            row(ui, "Task Manager", "Next to Start, on the left.", |ui| {
+                switch(ui, &mut w.taskmgr);
             });
             row(ui, "Show desktop", "Win+D.", |ui| {
                 switch(ui, &mut w.desktop);

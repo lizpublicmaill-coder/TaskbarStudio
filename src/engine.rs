@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, keybd_event};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, keybd_event};
 use windows_sys::Win32::UI::Shell::*;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -341,6 +341,35 @@ struct Icon {
     h: i32,
     /// Premultiplied ARGB.
     px: Vec<u32>,
+    /// A blurred black copy of the outline, drawn under the icon for depth.
+    shadow: Vec<u32>,
+}
+
+/// Blur the alpha of an icon into a soft black shadow image of the same size.
+fn make_shadow(px: &[u32], w: i32, h: i32) -> Vec<u32> {
+    let r = (w / 20).max(2);
+    let alpha: Vec<u32> = px.iter().map(|p| p >> 24).collect();
+    let pass = |src: &[u32], horizontal: bool| -> Vec<u32> {
+        let mut out = vec![0u32; src.len()];
+        let (len, lines) = if horizontal { (w, h) } else { (h, w) };
+        for line in 0..lines {
+            let at = |i: i32| -> usize { if horizontal { (line * w + i) as usize } else { (i * w + line) as usize } };
+            let mut sum: u32 = (0..=r.min(len - 1)).map(|i| src[at(i)]).sum();
+            for i in 0..len {
+                let n = ((i + r).min(len - 1) - (i - r).max(0) + 1) as u32;
+                out[at(i)] = sum / n.max(1);
+                if i + r + 1 < len {
+                    sum += src[at(i + r + 1)];
+                }
+                if i - r >= 0 {
+                    sum -= src[at(i - r)];
+                }
+            }
+        }
+        out
+    };
+    let blurred = pass(&pass(&alpha, true), false);
+    blurred.into_iter().map(|a| a << 24).collect()
 }
 
 /// Read an HICON's pixels into memory so the handle does not have to be kept.
@@ -381,7 +410,7 @@ fn decode_icon(icon: HICON) -> Option<Icon> {
                 return None;
             }
             let has_alpha = color.iter().any(|p| p >> 24 != 0);
-            let px = color
+            let px: Vec<u32> = color
                 .iter()
                 .enumerate()
                 .map(|(i, &p)| {
@@ -396,7 +425,8 @@ fn decode_icon(icon: HICON) -> Option<Icon> {
                     if has_alpha { (a << 24) | (r << 16) | (g << 8) | b } else { (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255) }
                 })
                 .collect();
-            Some(Icon { w, h, px })
+            let shadow = make_shadow(&px, w, h);
+            Some(Icon { w, h, px, shadow })
         })();
         DeleteObject(info.hbmColor);
         DeleteObject(info.hbmMask);
@@ -405,11 +435,17 @@ fn decode_icon(icon: HICON) -> Option<Icon> {
 }
 
 fn draw_icon(dst: &mut Canvas, ic: &Icon, x: i32, y: i32, size: i32, alpha: u32) {
+    // Soft shadow first, slightly lower, so icons sit above the glass.
+    draw_pixels(dst, &ic.shadow, ic.w, ic.h, x, y + (size / 14).max(1), size, alpha * 95 / 255);
+    draw_pixels(dst, &ic.px, ic.w, ic.h, x, y, size, alpha);
+}
+
+fn draw_pixels(dst: &mut Canvas, src: &[u32], sw: i32, sh: i32, x: i32, y: i32, size: i32, alpha: u32) {
     if size <= 0 {
         return;
     }
-    let (sx, sy) = (ic.w as f32 / size as f32, ic.h as f32 / size as f32);
-    let at = |ix: i32, iy: i32| ic.px[(iy.clamp(0, ic.h - 1) * ic.w + ix.clamp(0, ic.w - 1)) as usize];
+    let (sx, sy) = (sw as f32 / size as f32, sh as f32 / size as f32);
+    let at = |ix: i32, iy: i32| src[(iy.clamp(0, sh - 1) * sw + ix.clamp(0, sw - 1)) as usize];
     let bilinear = |fx: f32, fy: f32| -> [f32; 4] {
         let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
         let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
@@ -489,6 +525,7 @@ enum Hit {
     Clock,
     Desktop,
     TaskView,
+    TaskMgr,
 }
 
 #[derive(Default)]
@@ -667,6 +704,11 @@ impl Engine {
         if dock != self.dock_cfg {
             let was = self.dock_cfg.enabled;
             self.dock_cfg = dock;
+            self.icons.remove("start:custom");
+            if !self.dock_cfg.start_icon.trim().is_empty() {
+                let icon = icon_for(self.dock_cfg.start_icon.trim().trim_matches('"'), 0, None);
+                self.icons.insert("start:custom".into(), icon);
+            }
             self.pins_at = None;
             self.geom = None;
             self.dirty = true;
@@ -1177,7 +1219,7 @@ impl Engine {
         let n_right = quick + wd.tray as i32 + widths.len() as i32;
         let right_w = if n_right == 0 { 0 } else { gap + quick * qw + chevron_w + widths.iter().sum::<i32>() + gap2 * (wd.tray as i32 + widths.len() as i32 - 1).max(0) };
         let mw = px(28.0);
-        let cells_w = cell * (1 + self.items.len() as i32);
+        let cells_w = cell * (1 + wd.taskmgr as i32 + self.items.len() as i32);
         let shelf_w = if wd.shelf { cell } else { 0 };
         let music_w = if wd.music { 3 * mw } else { 0 };
         let w = pad + cells_w + shelf_w + music_w + right_w + pad;
@@ -1247,13 +1289,31 @@ impl Engine {
         if self.hover == Some(Hit::Start) {
             hover_bg(&mut cv, cx, cell);
         }
-        let q = u * 40 / 100;
-        let (ox, oy) = (cx + (cell - 2 * q - px(3.0)) / 2, pt + pad + (u - 2 * q - px(3.0)) / 2);
-        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            cv.rrect(ox + i * (q + px(3.0)), oy + j * (q + px(3.0)), q, q, px(2.0) as f32, d.accent, 255);
+        if let Some(Some(ic)) = self.icons.get("start:custom") {
+            draw_icon(&mut cv, ic, cx + (cell - u) / 2, pt + pad, u, 255);
+        } else {
+            let q = u * 40 / 100;
+            let (ox, oy) = (cx + (cell - 2 * q - px(3.0)) / 2, pt + pad + (u - 2 * q - px(3.0)) / 2);
+            for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                cv.rrect(ox + i * (q + px(3.0)), oy + j * (q + px(3.0)), q, q, px(2.0) as f32, d.accent, 255);
+            }
         }
         self.hits.push(([cx, pt, cx + cell, pt + h], Hit::Start));
         cx += cell;
+        if wd.taskmgr {
+            if self.hover == Some(Hit::TaskMgr) {
+                hover_bg(&mut cv, cx, cell);
+            }
+            // Three rising bars in a frame: a performance graph.
+            let (gx, gy, st) = (cx as f32 + cell as f32 / 2.0, (pt + h / 2) as f32, 1.5 * s);
+            cv.ring((gx - 10.0 * s) as i32, (gy - 9.0 * s) as i32, (20.0 * s) as i32, (18.0 * s) as i32, 4.0 * s, st, ink, 225);
+            for (k, bh) in [5.0f32, 8.0, 11.0].into_iter().enumerate() {
+                let bx = gx - 6.0 * s + k as f32 * 4.5 * s;
+                cv.rrect(bx as i32, (gy + 5.0 * s - bh * s) as i32, (2.6 * s).max(2.0) as i32, (bh * s) as i32, 1.0 * s, d.accent, 255);
+            }
+            self.hits.push(([cx, pt, cx + cell, pt + h], Hit::TaskMgr));
+            cx += cell;
+        }
         // Apps are drawn per frame (they grow under the mouse); only their slots are laid out here.
         for i in 0..self.items.len() {
             self.cells.push(cx + cell / 2);
@@ -2185,6 +2245,11 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 return 0;
             }
+            // Ctrl+Alt+Shift+R: give the Windows taskbar back and stop, whatever state things are in.
+            WM_HOTKEY => {
+                PostQuitMessage(0);
+                return 0;
+            }
             WM_ENDSESSION if wp != 0 => {
                 with(|e| e.shutdown());
                 return 0;
@@ -2278,8 +2343,27 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32);
                     files.push(String::from_utf16_lossy(&buf[..len]));
                 }
+                let mut at = POINT { x: 0, y: 0 };
+                DragQueryPoint(drop, &mut at);
                 DragFinish(drop);
-                with(|e| e.add_to_shelf(files));
+                with(|e| {
+                    // Programs and shortcuts dropped on the apps are pinned, like dragging onto a taskbar.
+                    let on_shelf = e.hit_at(at.x, at.y) == Some(Hit::Shelf);
+                    let (programs, others): (Vec<String>, Vec<String>) = if on_shelf {
+                        (Vec::new(), files)
+                    } else {
+                        files.into_iter().partition(|f| {
+                            let l = f.to_lowercase();
+                            l.ends_with(".exe") || l.ends_with(".lnk")
+                        })
+                    };
+                    let exes: Vec<String> = programs
+                        .iter()
+                        .filter_map(|f| if f.to_lowercase().ends_with(".lnk") { crate::pins::resolve(std::path::Path::new(f)).map(|p| p.exe) } else { Some(f.clone()) })
+                        .collect();
+                    pin_all(&exes);
+                    e.add_to_shelf(others);
+                });
                 return 0;
             }
             WM_LBUTTONUP => {
@@ -2306,6 +2390,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     // Windows' own shortcuts: quick settings (Win+A) and calendar (Win+N).
                     Some(Hit::Chevron) => win_combo(b'A'),
                     Some(Hit::Desktop) => win_combo(b'D'),
+                    Some(Hit::TaskMgr) => platform::open("taskmgr.exe"),
                     Some(Hit::TaskView) => win_combo(0x09),
                     Some(Hit::Clock) => win_combo(b'N'),
                     None => {}
@@ -2544,6 +2629,28 @@ fn dock_menu(owner: HWND, item: Option<Item>) {
     }
 }
 
+/// Add programs to the pinned list (saved profile and live dock together).
+fn pin_all(paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let edit = |pins: &mut Vec<String>| {
+        for p in paths {
+            if pins.len() < MAX_PINNED && !pins.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+                pins.push(p.clone());
+            }
+        }
+    };
+    let mut cfg = Config::load();
+    if let Some(d) = cfg.applied_dock.as_mut() {
+        edit(&mut d.pinned);
+    }
+    if let Some(p) = cfg.profiles.get_mut(cfg.active) {
+        edit(&mut p.dock.pinned);
+    }
+    let _ = cfg.save();
+}
+
 /// Pinning edits the saved profile and the live dock together.
 fn toggle_pin(it: &Item) {
     let edit = |pins: &mut Vec<String>| {
@@ -2614,12 +2721,14 @@ pub fn run() {
             e.tray(NIM_ADD);
             e.reload(true);
         });
+        let _ = RegisterHotKey(msg, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, b'R' as u32);
         SetTimer(msg, 1, TICK_MS, None);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        UnregisterHotKey(msg, 1);
         KillTimer(msg, 1);
         if let Some(mut engine) = ENGINE.with(|cell| cell.borrow_mut().take()) {
             engine.shutdown();
