@@ -1,21 +1,16 @@
 use crate::platform;
 use crate::settings::*;
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Stroke, StrokeKind, Vec2, pos2, vec2};
 
-const ACCENT: Color32 = Color32::from_rgb(112, 104, 240);
-/// First build line with the native movable / small taskbar (24H2 and later).
-const MOVABLE_BUILD: u32 = 26100;
+const ACCENT: Color32 = Color32::from_rgb(104, 96, 240);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Home,
-    Appearance,
-    Layout,
     Dock,
+    Widgets,
     Windows,
-    Behavior,
     Profiles,
-    About,
+    General,
 }
 
 pub struct Studio {
@@ -33,14 +28,14 @@ impl Studio {
         let mut cfg = Config::load();
         if cfg.profiles.is_empty() {
             // Start from what the user actually has, so Apply changes nothing by surprise.
-            cfg.profiles.push(Profile { name: "My taskbar".into(), native: platform::read_native(), ..Profile::default() });
+            cfg.profiles.push(Profile { name: "My dock".into(), native: platform::read_native(), ..Profile::default() });
         }
         let page = match std::env::var("TS_PAGE").as_deref() {
-            Ok("appearance") => Page::Appearance,
-            Ok("layout") => Page::Layout,
-            Ok("dock") => Page::Dock,
+            Ok("widgets") => Page::Widgets,
             Ok("windows") => Page::Windows,
-            _ => Page::Home,
+            Ok("profiles") => Page::Profiles,
+            Ok("general") => Page::General,
+            _ => Page::Dock,
         };
         let now = platform::read_native();
         for p in &mut cfg.profiles {
@@ -65,15 +60,19 @@ impl Studio {
 
     fn apply(&mut self) {
         let p = self.profile().clone();
-        self.cfg.applied = Some(p.effects);
+        // The Windows taskbar's own settings are not touched: only the dock, the window theme and
+        // the colour mode are applied. Anything an older version applied is cleared.
+        self.cfg.applied = None;
         self.cfg.applied_dock = Some(p.dock.clone());
         self.cfg.applied_theme = Some(p.theme.clone());
         if let Err(e) = self.cfg.save() {
             self.status = format!("Not applied, settings could not be saved: {e}");
             return;
         }
-        let helper = p.effects.active() || p.dock.enabled || p.theme.active();
-        self.status = platform::apply(&p.native, &p.effects, self.cfg.autostart, helper, p.dock.enabled && p.dock.taskbar != TaskbarMode::Keep).message("Applied.");
+        let helper = p.dock.enabled || p.theme.active();
+        let mut native = platform::read_native();
+        (native.light_apps, native.light_system, native.mode_set) = (p.native.light_apps, p.native.light_system, p.native.mode_set);
+        self.status = platform::apply(&native, &Effects::default(), self.cfg.autostart, helper, false).message("Applied.");
     }
 
     fn restore(&mut self) {
@@ -83,231 +82,42 @@ impl Studio {
         self.cfg.applied_theme = None;
         self.cfg.autostart = false;
         self.persist();
-        self.status = report.message("Restored the taskbar you had before. Your profiles are kept.");
+        self.status = report.message("Everything is back the way it was. Your profiles are kept.");
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         let p = self.profile().clone();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 168.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 14.0, Color32::from_rgb(74, 82, 140));
-        // Simple wallpaper so transparency is visible.
-        for (x, h, c) in [(0.2, 95.0, 0x2c3566), (0.55, 125.0, 0x39427a), (0.85, 85.0, 0x232a52)] {
+        painter.rect_filled(rect, 16.0, Color32::from_rgb(64, 72, 138));
+        // A simple wallpaper so transparency is visible.
+        for (x, h, c) in [(0.18, 100.0, 0x3a4482), (0.52, 135.0, 0x4a549a), (0.86, 92.0, 0x2c3466)] {
             let cx = rect.left() + rect.width() * x;
             let color = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-            painter.add(egui::Shape::convex_polygon(
-                vec![pos2(cx - 220.0, rect.bottom()), pos2(cx, rect.bottom() - h), pos2(cx + 220.0, rect.bottom())],
-                color,
-                Stroke::NONE,
-            ));
+            painter.add(egui::Shape::convex_polygon(vec![pos2(cx - 240.0, rect.bottom()), pos2(cx, rect.bottom() - h), pos2(cx + 240.0, rect.bottom())], color, Stroke::NONE));
         }
-
-        let ctx = ui.ctx().clone();
-        let anim = |id: &str, v: f32| ctx.animate_value_with_time(egui::Id::unique(id), v, 0.2);
-        let e = p.effects;
-        let n = p.native;
-        let thick = anim("thick", if n.button_size == 0 { 32.0 } else { 46.0 });
-        let (mx, my) = (anim("mx", e.margin_x as f32), anim("my", e.margin_y as f32));
-        let vertical = n.position == 0 || n.position == 2;
-        let mut bar = rect;
-        match n.position {
-            0 => bar.max.x = rect.left() + thick,
-            1 => bar.max.y = rect.top() + thick,
-            2 => bar.min.x = rect.right() - thick,
-            _ => bar.min.y = rect.bottom() - thick,
-        }
-        let bar = bar.shrink2(vec2(mx, my));
-        let fade = anim("opacity", e.opacity as f32 / 100.0) * if matches!(self.page, Page::Dock | Page::Windows) { 0.0 } else { 1.0 };
-        let [r, g, b] = e.color;
-        let fill = match e.material {
-            Material::Windows => Color32::from_rgba_unmultiplied(32, 32, 36, 230),
-            Material::Clear => Color32::TRANSPARENT,
-            Material::Solid => Color32::from_rgb(r, g, b),
-            _ => Color32::from_rgba_unmultiplied(r, g, b, (e.tint as f32 * 2.55) as u8),
-        };
-        let radius = CornerRadius::same(anim("radius", e.radius as f32) as u8);
-        painter.rect_filled(bar, radius, fill.gamma_multiply(fade));
-
-        let icon = if n.button_size == 0 { 16.0 } else { 24.0 };
-        let step = icon + 14.0;
-        let mut colors = vec![0x2f9df4u32];
-        if n.search != 0 {
-            colors.push(0xd8dcec);
-        }
-        if n.task_view {
-            colors.push(0x9aa0c0);
-        }
-        colors.extend([0xf2c14e, 0x34a853, 0x5865f2]);
-        let length = step * colors.len() as f32;
-        let (along_min, along_max) = if vertical { (bar.top(), bar.bottom()) } else { (bar.left(), bar.right()) };
-        let target = if n.alignment == 0 { along_min + 8.0 } else { (along_min + along_max - length) / 2.0 };
-        // Animate the offset within the bar, not the screen coordinate.
-        let start = along_min + anim("align", target - along_min);
-        for (i, c) in colors.iter().enumerate() {
-            let along = start + step * (i as f32 + 0.5);
-            let centre = if vertical { pos2(bar.center().x, along) } else { pos2(along, bar.center().y) };
-            if bar.contains(centre) {
-                let color = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, *c as u8);
-                painter.rect_filled(Rect::from_center_size(centre, Vec2::splat(icon)), 5.0, color.gamma_multiply(fade));
-            }
-        }
-        if !vertical {
-            let clock = if n.seconds { "12:34:56" } else { "12:34" };
-            painter.text(pos2(bar.right() - 12.0, bar.center().y), Align2::RIGHT_CENTER, clock, FontId::proportional(13.0), Color32::WHITE.gamma_multiply(fade));
-        }
+        painter.circle_filled(rect.right_top() + vec2(-70.0, 44.0), 22.0, Color32::from_rgba_unmultiplied(255, 240, 200, 200));
         match self.page {
-            Page::Dock => draw_dock_preview(&painter, rect, &p.dock),
             Page::Windows => draw_window_preview(&painter, rect, &p.theme),
-            _ => {}
+            _ => draw_dock_preview(&painter, rect, &p.dock),
         }
-        painter.text(rect.left_top() + vec2(14.0, if n.position == 1 { 56.0 } else { 12.0 }), Align2::LEFT_TOP, "Preview (approximate)", FontId::proportional(13.0), Color32::WHITE);
-        if n.auto_hide {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "Auto-hide on: the bar slides away until you point at it", FontId::proportional(12.0), Color32::WHITE);
-        }
-    }
-
-    fn styles_card(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Style", "One-click looks. They change appearance only.", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (name, e) in styles() {
-                    if ui.selectable_label(self.profile().effects == e, name).clicked() {
-                        self.profile().effects = e;
-                    }
-                }
-            });
-        });
-    }
-
-    fn layout(&mut self, ui: &mut egui::Ui) {
-        let movable = self.build >= MOVABLE_BUILD;
-        let n = &mut self.profile().native;
-        card(ui, "Position", "Needs the Windows 11 movable-taskbar update (late 2026).", |ui| {
-            ui.add_enabled_ui(movable, |ui| choice(ui, &mut n.position, 3, &[(3, "Bottom"), (1, "Top"), (0, "Left"), (2, "Right")]));
-            hint(ui, if movable { "If nothing moves after Apply, install the latest Windows updates." } else { "Not available on this Windows build." });
-        });
-        card(ui, "Button and taskbar size", "Windows offers two sizes. Free pixel sizes are not possible.", |ui| {
-            ui.add_enabled_ui(movable, |ui| choice(ui, &mut n.button_size, 1, &[(1, "Default"), (0, "Small"), (2, "Small when full")]));
-        });
-        card(ui, "Alignment", "Windows 11 has no right alignment.", |ui| {
-            choice(ui, &mut n.alignment, 1, &[(0, "Left"), (1, "Center")]);
-        });
-        card(ui, "Combine buttons", "Never combining shows labels, which also changes spacing.", |ui| {
-            choice(ui, &mut n.combine, 0, &[(0, "Always"), (1, "When full"), (2, "Never")]);
-        });
-    }
-
-    fn appearance(&mut self, ui: &mut egui::Ui) {
-        self.styles_card(ui);
-        let d = Effects::default();
-        let e = &mut self.profile().effects;
-        card(ui, "Background", "Experimental: uses an undocumented Windows call. Results vary by build.", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for m in Material::ALL {
-                    ui.selectable_value(&mut e.material, m, format!("{m:?}"));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Color");
-                ui.color_edit_button_srgb(&mut e.color);
-                if ui.small_button("Reset").clicked() {
-                    (e.material, e.color, e.tint) = (d.material, d.color, d.tint);
-                }
-            });
-            slider(ui, "Color strength", &mut e.tint, 0..=100, d.tint, "%");
-            hint(ui, "Blur and Acrylic can look flat or opaque on newer builds. Try Clear, Tinted or Solid.");
-        });
-        card(ui, "Opacity", "Fades the whole taskbar, icons included.", |ui| {
-            slider(ui, "Opacity", &mut e.opacity, MIN_OPACITY..=100, d.opacity, "%");
-        });
-        card(ui, "Shape", "Trims the taskbar window. Wide side gaps can cut off Start or the clock.", |ui| {
-            slider(ui, "Corner radius", &mut e.radius, 0..=MAX_RADIUS, d.radius, " px");
-            slider(ui, "Side gap", &mut e.margin_x, 0..=MAX_MARGIN_X, d.margin_x, " px");
-            slider(ui, "Top and bottom gap", &mut e.margin_y, 0..=MAX_MARGIN_Y, d.margin_y, " px");
-        });
+        painter.text(rect.left_top() + vec2(16.0, 14.0), Align2::LEFT_TOP, "Preview", FontId::proportional(12.0), Color32::from_white_alpha(190));
     }
 
     fn dock_page(&mut self, ui: &mut egui::Ui) {
         let mut new_app = std::mem::take(&mut self.new_app);
         let d = &mut self.profile().dock;
-        card(ui, "Dock", "A floating dock with your apps and live widgets. It replaces the Windows taskbar while it runs.", |ui| {
-            ui.checkbox(&mut d.enabled, "Use the dock");
-            hint(ui, "Runs in the small background helper. Right-click a dock icon to pin it, or right-click empty space for settings and Exit.");
+        card(ui, "Dock", "A floating dock with your apps. The Windows taskbar can stay, hide or auto-hide.", |ui| {
+            row(ui, "Use the dock", "Runs in a small background helper. Right-click the dock for settings and Exit.", |ui| {
+                switch(ui, &mut d.enabled);
+            });
         });
-        card(ui, "Style", "", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (i, (name, ..)) in dock_styles().iter().enumerate() {
-                    if ui.button(*name).clicked() {
-                        d.apply_style(i);
-                    }
-                }
+        card(ui, "Apps", "", |ui| {
+            row(ui, "Follow my Windows taskbar", "Shows the apps you pinned to the taskbar, in the same order. Pins are only read, never changed.", |ui| {
+                switch(ui, &mut d.follow_taskbar);
             });
-            ui.horizontal_wrapped(|ui| {
-                for m in Material::ALL {
-                    ui.selectable_value(&mut d.material, m, format!("{m:?}"));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Color");
-                ui.color_edit_button_srgb(&mut d.color);
-            });
-            slider(ui, "Color strength", &mut d.tint, 0..=100, 22, "%");
-            slider(ui, "Corner radius", &mut d.radius, 0..=30, 22, " px");
-            hint(ui, "Blur and Acrylic need Windows to honor them; if the dock looks flat or black, use Solid or Clear.");
-        });
-        card(ui, "Accent and size", "", |ui| {
-            ui.horizontal(|ui| {
-                for c in ACCENTS {
-                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
-                    ui.painter().circle_filled(r.center(), 9.0, Color32::from_rgb(c[0], c[1], c[2]));
-                    if d.accent == c {
-                        ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.0, ui.visuals().text_color()));
-                    }
-                    if resp.clicked() {
-                        d.accent = c;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut d.size, DockSize::Small, "Small");
-                ui.selectable_value(&mut d.size, DockSize::Medium, "Medium");
-                ui.selectable_value(&mut d.size, DockSize::Large, "Large");
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut d.edge, Edge::Bottom, "Bottom edge");
-                ui.selectable_value(&mut d.edge, Edge::Top, "Top edge");
-            });
-            ui.checkbox(&mut d.reserve, "Keep maximized windows from covering the dock");
-        });
-        card(ui, "Windows taskbar", "Hidden or kept; it is always restored when you exit.", |ui| {
-            ui.selectable_value(&mut d.taskbar, TaskbarMode::Keep, "Keep it visible (the dock floats above it)");
-            ui.selectable_value(&mut d.taskbar, TaskbarMode::AutoHide, "Auto-hide (safe)");
-            ui.selectable_value(&mut d.taskbar, TaskbarMode::Hide, "Hide completely (also hides the system tray)");
-            hint(ui, "Keep: both bars show, like Lucent Obsidian, and the dock sits above the Windows taskbar. Auto-hide: pointing at the screen edge can bring the taskbar over the dock; choose Hide completely or move the dock to the other edge.");
-        });
-        let w = &mut d.widgets;
-        card(ui, "Widgets", "Built-in, no accounts or internet needed.", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut w.clock, "Clock");
-                ui.checkbox(&mut w.date, "Date");
-                ui.checkbox(&mut w.cpu, "CPU");
-                ui.checkbox(&mut w.memory, "Memory");
-                ui.checkbox(&mut w.battery, "Battery");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut w.clock24, "24-hour clock");
-                ui.checkbox(&mut w.seconds, "Seconds");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut w.music, "Music buttons");
-                ui.checkbox(&mut w.shelf, "File Shelf");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut w.tray, "Quick settings button (^)");
-                ui.checkbox(&mut w.previews, "Hover previews");
-            });
-            hint(ui, "Hover previews show live thumbnails of an app's windows; click one to switch, middle-click or the x to close it. The ^ button opens Windows quick settings, the clock opens the calendar. Music buttons send the media keys. Drop files on the shelf, click it to open them, right-click to remove. Scroll over a running app's icon to change only that app's volume.");
-        });
-        card(ui, "Pinned apps", "Pinned apps stay on the dock when closed.", |ui| {
+            ui.add_space(4.0);
+            hint(ui, "Extra apps (shown after the taskbar's). Right-click a running app on the dock to pin it here.");
             let mut remove = None;
             for (i, path) in d.pinned.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -321,102 +131,170 @@ impl Studio {
                 d.pinned.remove(i);
             }
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut new_app).hint_text(r"C:\Windows\explorer.exe").desired_width(380.0));
+                ui.add(egui::TextEdit::singleline(&mut new_app).hint_text(r"C:\Program Files\App\app.exe").desired_width(360.0));
                 if ui.add_enabled(!new_app.trim().is_empty() && d.pinned.len() < MAX_PINNED, egui::Button::new("Add")).clicked() {
                     d.pinned.push(new_app.trim().trim_matches('"').to_string());
                     new_app.clear();
                 }
             });
         });
+        card(ui, "Look", "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, (name, _, color, _)) in dock_styles().iter().enumerate() {
+                    let selected = d.color == *color && dock_styles()[i].1 == d.material && d.tint == dock_styles()[i].3;
+                    if chip(ui, name, Color32::from_rgb(color[0], color[1], color[2]), selected).clicked() {
+                        d.apply_style(i);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            row(ui, "Background", "Blur needs Windows 10 or 11; Solid and Clear always work.", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for m in Material::ALL {
+                        ui.selectable_value(&mut d.material, m, format!("{m:?}"));
+                    }
+                });
+            });
+            row(ui, "Color", "", |ui| {
+                ui.color_edit_button_srgb(&mut d.color);
+            });
+            slider(ui, "Color strength", &mut d.tint, 0..=100, 22, "%");
+            slider(ui, "Corner radius", &mut d.radius, 0..=30, 22, " px");
+            row(ui, "Accent", "Start button, active app and selections.", |ui| {
+                ui.horizontal(|ui| {
+                    for c in ACCENTS {
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+                        ui.painter().circle_filled(r.center(), 8.5, Color32::from_rgb(c[0], c[1], c[2]));
+                        if d.accent == c {
+                            ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(2.0, ui.visuals().text_color()));
+                        }
+                        if resp.clicked() {
+                            d.accent = c;
+                        }
+                    }
+                });
+            });
+        });
+        card(ui, "Size and place", "", |ui| {
+            row(ui, "Icon size", "", |ui| segmented(ui, &mut d.size, &[(DockSize::Small, "Small"), (DockSize::Medium, "Medium"), (DockSize::Large, "Large")]));
+            row(ui, "Screen edge", "", |ui| segmented(ui, &mut d.edge, &[(Edge::Bottom, "Bottom"), (Edge::Top, "Top")]));
+            row(ui, "Keep windows clear of the dock", "Maximised windows stop above it.", |ui| {
+                switch(ui, &mut d.reserve);
+            });
+        });
+        card(ui, "Motion", "", |ui| {
+            let mut m = d.magnify as f32;
+            row(ui, "Magnify on hover", "How big the icon under the mouse gets. 100% turns it off.", |ui| {
+                if ui.add(egui::Slider::new(&mut m, 100.0..=180.0).suffix("%").step_by(5.0)).changed() {
+                    d.magnify = m as u8;
+                }
+            });
+            row(ui, "Hop while an app starts", "The icon bounces until the app opens its window.", |ui| {
+                switch(ui, &mut d.bounce);
+            });
+            row(ui, "Name tags", "Shows the app name above the icon.", |ui| {
+                switch(ui, &mut d.labels);
+            });
+            row(ui, "Window previews", "Live pictures of an app's windows. Click to switch, middle-click to close.", |ui| {
+                switch(ui, &mut d.widgets.previews);
+            });
+        });
+        card(ui, "Windows taskbar", "It is always restored when you exit.", |ui| {
+            segmented(ui, &mut d.taskbar, &[(TaskbarMode::Keep, "Keep visible"), (TaskbarMode::AutoHide, "Auto-hide"), (TaskbarMode::Hide, "Hide completely")]);
+            hint(ui, "Keep: both bars show and the dock floats above the taskbar. Auto-hide: pointing at the screen edge can bring the taskbar over the dock. Hide completely also hides the Windows system tray.");
+        });
         self.new_app = new_app;
+    }
+
+    fn widgets_page(&mut self, ui: &mut egui::Ui) {
+        let w = &mut self.profile().dock.widgets;
+        card(ui, "Clock and system", "Built in. No accounts or internet needed.", |ui| {
+            row(ui, "Clock", "Opens the Windows calendar when clicked.", |ui| {
+                switch(ui, &mut w.clock);
+            });
+            row(ui, "Date", "", |ui| {
+                switch(ui, &mut w.date);
+            });
+            row(ui, "24-hour clock", "", |ui| {
+                switch(ui, &mut w.clock24);
+            });
+            row(ui, "Seconds", "", |ui| {
+                switch(ui, &mut w.seconds);
+            });
+            row(ui, "CPU load", "", |ui| {
+                switch(ui, &mut w.cpu);
+            });
+            row(ui, "Memory use", "", |ui| {
+                switch(ui, &mut w.memory);
+            });
+            row(ui, "Battery", "Laptops only.", |ui| {
+                switch(ui, &mut w.battery);
+            });
+        });
+        card(ui, "Buttons", "", |ui| {
+            row(ui, "Music controls", "Previous, play/pause and next, for whatever is playing.", |ui| {
+                switch(ui, &mut w.music);
+            });
+            row(ui, "File Shelf", "Drop files on it; click to open them, right-click to remove.", |ui| {
+                switch(ui, &mut w.shelf);
+            });
+            row(ui, "Quick settings (^)", "Wi-Fi, volume and brightness (Win+A).", |ui| {
+                switch(ui, &mut w.tray);
+            });
+            row(ui, "Show desktop", "Win+D.", |ui| {
+                switch(ui, &mut w.desktop);
+            });
+            row(ui, "Task view", "Win+Tab.", |ui| {
+                switch(ui, &mut w.taskview);
+            });
+        });
+        card(ui, "Per-app volume", "", |ui| {
+            hint(ui, "Scroll the mouse wheel over a running app's icon to change only that app's volume.");
+        });
     }
 
     fn windows_page(&mut self, ui: &mut egui::Ui) {
         let p = self.profile();
         let (n, t) = (&mut p.native, &mut p.theme);
         card(ui, "Windows theme", "Styles the frames of other apps: File Explorer, Settings, Notepad and more.", |ui| {
-            ui.checkbox(&mut t.enabled, "Theme my windows");
+            row(ui, "Theme my windows", "Runs in the background helper. Apps with their own title bar (many browsers and chat apps) are not affected.", |ui| {
+                switch(ui, &mut t.enabled);
+            });
             if ui.button("Lucent Obsidian preset").on_hover_text("Dark glass frames with an Acrylic backdrop").clicked() {
                 let exclude = std::mem::take(&mut t.exclude);
                 *t = WinTheme { exclude, ..WinTheme::lucent_obsidian() };
                 (n.light_apps, n.light_system, n.mode_set) = (false, false, true);
             }
-            hint(ui, "Runs in the background helper. Apps with their own custom title bar (many browsers and chat apps) are not affected. Windows running as administrator cannot be changed.");
         });
-        card(ui, "Color mode", "The same switch as Settings > Personalization > Colors. File Explorer and most apps follow it.", |ui| {
+        card(ui, "Color mode", "The same switch as Settings > Personalization > Colors.", |ui| {
             let mut dark = !n.light_apps && !n.light_system;
-            if ui.checkbox(&mut dark, "Dark mode for Windows and apps").changed() {
-                (n.light_apps, n.light_system, n.mode_set) = (!dark, !dark, true);
-            }
+            row(ui, "Dark mode for Windows and apps", "", |ui| {
+                if switch(ui, &mut dark).changed() {
+                    (n.light_apps, n.light_system, n.mode_set) = (!dark, !dark, true);
+                }
+            });
         });
         card(ui, "Title bars", "Force dark or light title bars, even in apps that ignore the system mode.", |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut t.titlebar, TitleBar::Leave, "Leave");
-                ui.selectable_value(&mut t.titlebar, TitleBar::Dark, "Dark");
-                ui.selectable_value(&mut t.titlebar, TitleBar::Light, "Light");
+            segmented(ui, &mut t.titlebar, &[(TitleBar::Leave, "Leave"), (TitleBar::Dark, "Dark"), (TitleBar::Light, "Light")]);
+            row(ui, "Custom title bar color", "Needs Windows 11 (build 22000 or later).", |ui| {
+                switch(ui, &mut t.tint_titles);
             });
-            ui.checkbox(&mut t.tint_titles, "Use a custom title bar color");
             ui.add_enabled_ui(t.tint_titles, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Color");
+                row(ui, "Color", "", |ui| {
                     ui.color_edit_button_srgb(&mut t.color);
                 });
             });
-            hint(ui, "Custom colors need Windows 11 (build 22000 or later).");
         });
         card(ui, "Backdrop", "Mica or Acrylic behind title bars and toolbars. Needs Windows 11 build 22621 or later.", |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut t.backdrop, Backdrop::Leave, "Leave");
-                ui.selectable_value(&mut t.backdrop, Backdrop::Mica, "Mica");
-                ui.selectable_value(&mut t.backdrop, Backdrop::Acrylic, "Acrylic");
-                ui.selectable_value(&mut t.backdrop, Backdrop::Tabbed, "Mica Alt");
-            });
+            segmented(ui, &mut t.backdrop, &[(Backdrop::Leave, "Leave"), (Backdrop::Mica, "Mica"), (Backdrop::Acrylic, "Acrylic"), (Backdrop::Tabbed, "Mica Alt")]);
             hint(ui, "It only shows where an app leaves its title bar or toolbar transparent, as File Explorer, Settings and Terminal do.");
         });
         card(ui, "Corners", "", |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut t.corners, Corners::Leave, "Leave");
-                ui.selectable_value(&mut t.corners, Corners::Round, "Rounded");
-                ui.selectable_value(&mut t.corners, Corners::Small, "Slightly rounded");
-                ui.selectable_value(&mut t.corners, Corners::Square, "Square");
-            });
+            segmented(ui, &mut t.corners, &[(Corners::Leave, "Leave"), (Corners::Round, "Rounded"), (Corners::Small, "Slightly rounded"), (Corners::Square, "Square")]);
         });
         card(ui, "Exclude programs", "Comma-separated, for example: game.exe, obs64.exe", |ui| {
             ui.add(egui::TextEdit::singleline(&mut t.exclude).desired_width(420.0));
         });
-    }
-
-    fn behavior(&mut self, ui: &mut egui::Ui) {
-        let d = Native::default();
-        let n = &mut self.profile().native;
-        card(ui, "Behavior", "Standard per-user Windows settings.", |ui| {
-            toggle(ui, "Auto-hide the taskbar", &mut n.auto_hide, d.auto_hide);
-            toggle(ui, "Task View button", &mut n.task_view, d.task_view);
-            toggle(ui, "Seconds in the clock", &mut n.seconds, d.seconds);
-            toggle(ui, "Taskbar on all displays", &mut n.all_displays, d.all_displays);
-        });
-        card(ui, "Search", "", |ui| {
-            choice(ui, &mut n.search, 3, &[(0, "Hidden"), (1, "Icon"), (3, "Icon and label"), (2, "Box")]);
-        });
-        card(ui, "Accent color", "Show your Windows accent color on Start and the taskbar (Dark mode only).", |ui| {
-            toggle(ui, "Use accent color", &mut n.accent_on_bar, d.accent_on_bar);
-            if ui.button("Pick the accent color in Windows Settings").clicked() {
-                platform::open("ms-settings:colors");
-            }
-        });
-        let before = self.cfg.autostart;
-        card(ui, "Startup", "Adds a per-user startup entry for the small background helper.", |ui| {
-            ui.checkbox(&mut self.cfg.autostart, "Apply my look when I sign in");
-        });
-        if before != self.cfg.autostart {
-            match platform::set_autostart(self.cfg.autostart) {
-                Ok(()) => self.persist(),
-                Err(e) => {
-                    self.cfg.autostart = before;
-                    self.status = e;
-                }
-            }
-        }
     }
 
     fn profiles(&mut self, ui: &mut egui::Ui) {
@@ -484,17 +362,29 @@ impl Studio {
         });
     }
 
-    fn about(&mut self, ui: &mut egui::Ui) {
+    fn general(&mut self, ui: &mut egui::Ui) {
+        let before = self.cfg.autostart;
+        card(ui, "Startup", "Adds a per-user startup entry for the small background helper.", |ui| {
+            row(ui, "Start with Windows", "Brings the dock and window theme back when you sign in.", |ui| {
+                switch(ui, &mut self.cfg.autostart);
+            });
+        });
+        if before != self.cfg.autostart {
+            match platform::set_autostart(self.cfg.autostart) {
+                Ok(()) => self.persist(),
+                Err(e) => {
+                    self.cfg.autostart = before;
+                    self.status = e;
+                }
+            }
+        }
+        card(ui, "If something looks wrong", "", |ui| {
+            ui.label("Press Restore at the bottom, or run: taskbar-studio.exe --restore");
+        });
         card(ui, "About", "", |ui| {
             ui.label(format!("Taskbar Studio {}", env!("CARGO_PKG_VERSION")));
             ui.label(if self.build == 0 { "Windows build: unknown".to_string() } else { format!("Windows build: {}", self.build) });
-            ui.label("No administrator rights needed. No system files are modified and nothing is injected into Explorer.");
-        });
-        card(ui, "Not possible without modifying Explorer", "So there are no controls for these.", |ui| {
-            ui.label("Right alignment, custom pixel height or icon size, and custom icon spacing.");
-        });
-        card(ui, "If something looks wrong", "", |ui| {
-            ui.label("Press Restore, or run: taskbar-studio.exe --restore");
+            hint(ui, "No administrator rights needed. No system files are modified and nothing is injected into Explorer.");
         });
     }
 }
@@ -503,26 +393,22 @@ impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let panel = ui.visuals().panel_fill;
         let pad = |x| egui::Frame::new().fill(panel).inner_margin(x);
-        egui::Panel::left("nav").exact_size(190.0).resizable(false).frame(pad(14)).show(ui, |ui| {
-            ui.label(RichText::new("Taskbar Studio").size(19.0).strong());
-            ui.add_space(16.0);
-            for (page, name) in [
-                (Page::Home, "Home"),
-                (Page::Appearance, "Appearance"),
-                (Page::Layout, "Size and position"),
-                (Page::Dock, "Dock"),
-                (Page::Windows, "Windows theme"),
-                (Page::Behavior, "Behavior"),
-                (Page::Profiles, "Profiles"),
-                (Page::About, "About"),
-            ] {
-                let button = egui::Button::selectable(self.page == page, name).min_size(vec2(ui.available_width(), 36.0));
+        egui::Panel::left("nav").exact_size(206.0).resizable(false).frame(pad(16)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 9.0, ACCENT);
+                ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(18.0, 6.0)), 3.0, Color32::from_white_alpha(235));
+                ui.label(RichText::new("Taskbar Studio").size(16.0).strong());
+            });
+            ui.add_space(18.0);
+            for (page, name) in [(Page::Dock, "Dock"), (Page::Widgets, "Widgets"), (Page::Windows, "Windows theme"), (Page::Profiles, "Profiles"), (Page::General, "General")] {
+                let button = egui::Button::selectable(self.page == page, name).min_size(vec2(ui.available_width(), 38.0));
                 if ui.add(button).clicked() {
                     self.page = page;
                 }
             }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                let label = if self.cfg.light { "Switch to dark" } else { "Switch to light" };
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                let label = if self.cfg.light { "Dark appearance" } else { "Light appearance" };
                 if ui.button(label).clicked() {
                     self.cfg.light = !self.cfg.light;
                     theme(ui.ctx(), self.cfg.light);
@@ -530,34 +416,30 @@ impl eframe::App for Studio {
                 }
             });
         });
-        egui::Panel::bottom("actions").frame(pad(12)).show(ui, |ui| {
+        egui::Panel::bottom("actions").frame(pad(14)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let apply = egui::Button::new(RichText::new("Apply changes").color(Color32::WHITE).strong()).fill(ACCENT).min_size(vec2(150.0, 36.0));
+                let apply = egui::Button::new(RichText::new("Apply").color(Color32::WHITE).strong()).fill(ACCENT).corner_radius(10).min_size(vec2(140.0, 38.0));
                 if ui.add(apply).clicked() {
                     self.apply();
                     self.persist();
                 }
-                if ui.add(egui::Button::new("Restore").min_size(vec2(90.0, 36.0))).on_hover_text("Put back the taskbar you had before using this app").clicked() {
+                if ui.add(egui::Button::new("Restore").corner_radius(10).min_size(vec2(96.0, 38.0))).on_hover_text("Put everything back the way it was").clicked() {
                     self.restore();
                 }
-                ui.add(egui::Label::new(&self.status).wrap());
+                ui.add(egui::Label::new(RichText::new(&self.status).weak()).wrap());
             });
         });
-        egui::CentralPanel::default().frame(pad(16)).show(ui, |ui| {
-            self.preview(ui);
-            ui.add_space(10.0);
+        egui::CentralPanel::default().frame(pad(18)).show(ui, |ui| {
+            if matches!(self.page, Page::Dock | Page::Widgets | Page::Windows) {
+                self.preview(ui);
+                ui.add_space(12.0);
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
-                Page::Home => {
-                    self.styles_card(ui);
-                    self.layout(ui);
-                }
-                Page::Appearance => self.appearance(ui),
                 Page::Dock => self.dock_page(ui),
+                Page::Widgets => self.widgets_page(ui),
                 Page::Windows => self.windows_page(ui),
-                Page::Layout => self.layout(ui),
-                Page::Behavior => self.behavior(ui),
                 Page::Profiles => self.profiles(ui),
-                Page::About => self.about(ui),
+                Page::General => self.general(ui),
             });
         });
         // Keep edits across restarts; wait for the mouse so dragging does not hammer the disk.
@@ -573,133 +455,204 @@ fn theme(ctx: &egui::Context, light: bool) {
     ctx.all_styles_mut(|s| {
         let dark = s.visuals.dark_mode;
         let v = &mut s.visuals;
-        v.panel_fill = if dark { Color32::from_rgb(27, 28, 40) } else { Color32::from_rgb(242, 243, 248) };
-        v.faint_bg_color = if dark { Color32::from_rgb(37, 39, 54) } else { Color32::WHITE };
+        v.panel_fill = if dark { Color32::from_rgb(22, 23, 33) } else { Color32::from_rgb(243, 244, 249) };
+        v.faint_bg_color = if dark { Color32::from_rgb(32, 34, 48) } else { Color32::WHITE };
+        v.extreme_bg_color = if dark { Color32::from_rgb(16, 17, 25) } else { Color32::from_rgb(232, 234, 242) };
         v.selection.bg_fill = ACCENT;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         v.slider_trailing_fill = true;
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
-            w.corner_radius = CornerRadius::same(9);
+            w.corner_radius = CornerRadius::same(10);
         }
-        s.spacing.item_spacing = vec2(8.0, 8.0);
-        s.spacing.button_padding = vec2(12.0, 6.0);
-        s.spacing.slider_width = 280.0;
+        s.spacing.item_spacing = vec2(10.0, 10.0);
+        s.spacing.button_padding = vec2(14.0, 7.0);
+        s.spacing.slider_width = 220.0;
     });
 }
 
 fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(12).inner_margin(14).show(ui, |ui| {
+    let stroke = Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.7));
+    egui::Frame::new().fill(ui.visuals().faint_bg_color).stroke(stroke).corner_radius(16).inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title).size(15.0).strong());
         if !subtitle.is_empty() {
             hint(ui, subtitle);
         }
+        ui.add_space(2.0);
         body(ui);
     });
+    ui.add_space(4.0);
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).weak());
 }
 
-fn choice(ui: &mut egui::Ui, value: &mut u32, default: u32, options: &[(u32, &str)]) {
-    ui.horizontal_wrapped(|ui| {
-        for &(v, name) in options {
-            ui.selectable_value(value, v, name);
-        }
-        if *value != default && ui.small_button("Reset").clicked() {
-            *value = default;
-        }
+/// A setting: name and explanation on the left, the control on the right.
+fn row(ui: &mut egui::Ui, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 250.0).max(180.0));
+            ui.label(title);
+            if !desc.is_empty() {
+                hint(ui, desc);
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
 }
 
-fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool, default: bool) {
-    ui.horizontal(|ui| {
-        ui.checkbox(value, label);
-        if *value != default && ui.small_button("Reset").clicked() {
-            *value = default;
-        }
+/// An on/off switch that slides.
+fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 24.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
+    let off = ui.visuals().widgets.inactive.bg_fill;
+    let track = Color32::from_rgb(
+        (off.r() as f32 + (ACCENT.r() as f32 - off.r() as f32) * t) as u8,
+        (off.g() as f32 + (ACCENT.g() as f32 - off.g() as f32) * t) as u8,
+        (off.b() as f32 + (ACCENT.b() as f32 - off.b() as f32) * t) as u8,
+    );
+    ui.painter().rect_filled(rect, 12.0, track);
+    let x = rect.left() + 12.0 + (rect.width() - 24.0) * t;
+    ui.painter().circle_filled(pos2(x, rect.center().y), 9.5, Color32::WHITE);
+    resp
+}
+
+/// A row of mutually exclusive choices in one rounded track.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
+    egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(11).inner_margin(3).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (v, name) in options {
+                let selected = *value == *v;
+                let text = RichText::new(*name).color(if selected { Color32::WHITE } else { ui.visuals().text_color() });
+                let button = egui::Button::new(text).fill(if selected { ACCENT } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(8);
+                if ui.add(button).clicked() {
+                    *value = *v;
+                }
+            }
+        });
     });
+}
+
+/// A style swatch: a colour dot with the style's name.
+fn chip(ui: &mut egui::Ui, name: &str, color: Color32, selected: bool) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(name.to_string(), font, ui.visuals().text_color());
+    let size = vec2(galley.size().x + 44.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let bg = if selected { ACCENT.gamma_multiply(0.28) } else if resp.hovered() { ui.visuals().widgets.hovered.bg_fill } else { ui.visuals().widgets.inactive.bg_fill };
+    ui.painter().rect_filled(rect, 16.0, bg);
+    if selected {
+        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+    }
+    let dot = pos2(rect.left() + 17.0, rect.center().y);
+    ui.painter().circle_filled(dot, 7.0, color);
+    ui.painter().circle_stroke(dot, 7.0, Stroke::new(1.0, Color32::from_white_alpha(60)));
+    ui.painter().galley(pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0), galley, ui.visuals().text_color());
+    resp
 }
 
 fn slider(ui: &mut egui::Ui, label: &str, value: &mut u8, range: std::ops::RangeInclusive<u8>, default: u8, unit: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized([130.0, 18.0], egui::Label::new(label));
-        ui.add(egui::Slider::new(value, range).suffix(unit));
+    row(ui, label, "", |ui| {
         if *value != default && ui.small_button("Reset").clicked() {
             *value = default;
         }
+        ui.add(egui::Slider::new(value, range).suffix(unit));
     });
 }
 
 fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
-    let (w, h) = (rect.width().min(500.0), 50.0);
+    let (w, h) = (rect.width().min(560.0), 54.0);
     let top = d.edge == Edge::Top;
-    let y = if top { rect.top() + 36.0 } else { rect.bottom() - h - 10.0 };
+    let y = if top { rect.top() + 40.0 } else { rect.bottom() - h - 14.0 };
     let pill = Rect::from_min_size(pos2(rect.center().x - w / 2.0, y), vec2(w, h));
     let [r, g, b] = d.color;
     let alpha = match d.material {
         Material::Solid => 255,
         Material::Clear => 0,
+        Material::Acrylic => (d.tint as f32 * 1.6).max(36.0) as u8,
         _ => (d.tint as f32 * 2.55).max(40.0) as u8,
     };
-    painter.rect_filled(pill, CornerRadius::same((d.radius as f32).min(h / 2.0) as u8), Color32::from_rgba_unmultiplied(r, g, b, alpha));
-    let ink = if d.light_text() { Color32::WHITE } else { Color32::from_rgb(22, 24, 34) };
+    let radius = (d.radius as f32).min(h / 2.0);
+    painter.rect_filled(pill, CornerRadius::same(radius as u8), Color32::from_rgba_unmultiplied(r, g, b, alpha));
+    let light = d.light_text();
+    let ink = if light { Color32::WHITE } else { Color32::from_rgb(22, 24, 34) };
+    painter.rect_stroke(pill, CornerRadius::same(radius as u8), Stroke::new(1.0, ink.gamma_multiply(0.16)), StrokeKind::Inside);
     let accent = Color32::from_rgb(d.accent[0], d.accent[1], d.accent[2]);
-    let mut x = pill.left() + 16.0;
-    painter.rect_filled(Rect::from_min_size(pos2(x, y + 15.0), Vec2::splat(20.0)), 4.0, accent);
-    for c in [0x2f9df4u32, 0xf2c14e, 0x34a853, 0x5865f2] {
-        x += 38.0;
-        painter.rect_filled(Rect::from_min_size(pos2(x, y + 15.0), Vec2::splat(20.0)), 5.0, Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+    // Apps, with the one under the "mouse" magnified.
+    let mut x = pill.left() + 18.0;
+    painter.rect_filled(Rect::from_min_size(pos2(x, pill.top() + 17.0), Vec2::splat(20.0)), 4.0, accent);
+    x += 40.0;
+    let bottom = pill.top() + 37.0;
+    let max = d.magnify as f32 / 100.0;
+    for (i, c) in [0x2f9df4u32, 0xf2c14e, 0x34a853, 0x5865f2, 0xe8484f].into_iter().enumerate() {
+        let near = [0.55, 0.85, 1.0, 0.85, 0.55][i];
+        let sc = 1.0 + (max - 1.0) * near * near;
+        let size = 22.0 * sc;
+        let color = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        painter.rect_filled(Rect::from_min_max(pos2(x + 11.0 - size / 2.0, bottom - size), pos2(x + 11.0 + size / 2.0, bottom)), size * 0.24, color);
+        painter.rect_filled(Rect::from_center_size(pos2(x + 11.0, pill.bottom() - 8.0), vec2(if i == 2 { 12.0 } else { 4.0 }, 3.0)), 1.5, if i == 2 { accent } else { ink.gamma_multiply(0.6) });
+        x += 34.0 + (size - 22.0) * 0.6;
     }
-    painter.rect_filled(Rect::from_min_size(pos2(x + 6.0, y + 40.0), vec2(8.0, 3.0)), 1.5, accent);
-    // Right side, like the real dock: "^" button, then the clock card.
-    let mut x = pill.right() - 10.0;
-    let card = |x: f32, w: f32| Rect::from_min_size(pos2(x - w, y + 5.0), vec2(w, h - 10.0));
+    // Right side: buttons, then fixed-width cards.
+    let mut rx = pill.right() - 12.0;
+    let card = |rx: f32, w: f32| Rect::from_min_size(pos2(rx - w, pill.top() + 6.0), vec2(w, h - 12.0));
     let mut cards: Vec<(&str, &str, f32)> = Vec::new();
     if d.widgets.clock || d.widgets.date {
-        cards.push((if d.widgets.clock { "12:34" } else { "12/15/2026" }, if d.widgets.clock && d.widgets.date { "12/15/2026" } else { "" }, 78.0));
+        cards.push((if d.widgets.clock { "12:34" } else { "12/15/2026" }, if d.widgets.clock && d.widgets.date { "12/15/2026" } else { "" }, 74.0));
     }
     if d.widgets.memory {
-        cards.push(("34%", "RAM", 46.0));
+        cards.push(("34%", "RAM", 44.0));
     }
     if d.widgets.cpu {
-        cards.push(("12%", "CPU", 46.0));
+        cards.push(("12%", "CPU", 44.0));
     }
     for (value, label, cw) in cards {
-        let r = card(x, cw);
-        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.06));
-        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), egui::StrokeKind::Inside);
-        let cx = r.center().x;
+        let r = card(rx, cw);
+        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.07));
+        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
         if label.is_empty() {
-            painter.text(pos2(cx, r.center().y), Align2::CENTER_CENTER, value, FontId::proportional(13.0), ink);
+            painter.text(r.center(), Align2::CENTER_CENTER, value, FontId::proportional(12.0), ink);
         } else {
-            painter.text(pos2(cx, r.center().y - 7.0), Align2::CENTER_CENTER, value, FontId::proportional(13.0), ink);
-            painter.text(pos2(cx, r.center().y + 8.0), Align2::CENTER_CENTER, label, FontId::proportional(9.0), ink.gamma_multiply(0.6));
+            painter.text(pos2(r.center().x, r.center().y - 6.0), Align2::CENTER_CENTER, value, FontId::proportional(12.0), ink);
+            painter.text(pos2(r.center().x, r.center().y + 8.0), Align2::CENTER_CENTER, label, FontId::proportional(8.5), ink.gamma_multiply(0.6));
         }
-        x -= cw + 6.0;
+        rx -= cw + 6.0;
     }
     if d.widgets.tray {
-        let r = card(x, h - 10.0);
-        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.06));
-        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), egui::StrokeKind::Inside);
+        let r = card(rx, h - 12.0);
+        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.07));
+        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
         let c = r.center() + vec2(0.0, 1.0);
-        let st = Stroke::new(1.6, ink.gamma_multiply(0.9));
+        let st = Stroke::new(1.5, ink.gamma_multiply(0.9));
         painter.line_segment([c + vec2(-5.0, 2.5), c + vec2(0.0, -2.5)], st);
         painter.line_segment([c + vec2(0.0, -2.5), c + vec2(5.0, 2.5)], st);
+        rx -= h - 12.0 + 8.0;
+    }
+    for on in [d.widgets.desktop, d.widgets.taskview] {
+        if on {
+            let c = pos2(rx - 10.0, pill.center().y);
+            painter.rect_stroke(Rect::from_center_size(c, vec2(15.0, 10.0)), 2.5, Stroke::new(1.4, ink.gamma_multiply(0.85)), StrokeKind::Inside);
+            rx -= 28.0;
+        }
     }
     if !d.enabled {
-        painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, "Dock is off", FontId::proportional(12.0), Color32::WHITE);
+        painter.text(rect.center_top() + vec2(0.0, 14.0), Align2::CENTER_TOP, "The dock is off", FontId::proportional(12.0), Color32::from_white_alpha(220));
     }
 }
 
 fn draw_window_preview(painter: &egui::Painter, rect: Rect, t: &WinTheme) {
-    let win = Rect::from_center_size(rect.center() + vec2(0.0, 6.0), vec2(300.0, 110.0));
-    painter.rect_filled(win, 8.0, Color32::from_rgb(36, 38, 52));
-    let title = Rect::from_min_size(win.min, vec2(win.width(), 28.0));
+    let win = Rect::from_center_size(rect.center() + vec2(0.0, 8.0), vec2(340.0, 112.0));
+    painter.rect_filled(win, 10.0, Color32::from_rgb(34, 36, 50));
+    let title = Rect::from_min_size(win.min, vec2(win.width(), 30.0));
     let [r, g, b] = if t.tint_titles { t.color } else { [48, 50, 66] };
-    painter.rect_filled(title, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, Color32::from_rgb(r, g, b));
+    painter.rect_filled(title, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, Color32::from_rgb(r, g, b));
     let ink = if 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 150.0 { Color32::BLACK } else { Color32::WHITE };
-    painter.text(title.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "File Explorer", FontId::proportional(12.0), ink);
-    painter.text(win.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Approximate: real windows follow Windows' own rendering", FontId::proportional(10.0), Color32::from_gray(150));
+    painter.text(title.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, "File Explorer", FontId::proportional(12.0), ink);
+    painter.text(win.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "Approximate: real windows follow Windows' own drawing", FontId::proportional(10.0), Color32::from_gray(150));
 }

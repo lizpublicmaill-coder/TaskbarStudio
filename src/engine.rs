@@ -138,6 +138,26 @@ impl Canvas {
         self.px().fill(0);
     }
 
+    fn pixels(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }
+    }
+
+    /// A soft white sheen over the top half of a rounded rectangle, like light on glass.
+    fn gloss(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, strength: u32) {
+        let (cx, cy, hw, hh) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0, w as f32 / 2.0, h as f32 / 2.0);
+        let half = (h as f32 * 0.55).max(1.0);
+        for py in y.max(0)..(y + h).min(self.h) {
+            let fade = 1.0 - ((py - y) as f32 / half);
+            if fade <= 0.0 {
+                break;
+            }
+            for px in x.max(0)..(x + w).min(self.w) {
+                let c = coverage(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hw, hh, r);
+                self.blend(px, py, [255, 255, 255], (c * fade * fade * strength as f32 * 0.4) as u32);
+            }
+        }
+    }
+
     /// Source-over a straight-alpha colour onto one pixel.
     fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], a: u32) {
         if a == 0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
@@ -237,6 +257,18 @@ fn seg(cv: &mut Canvas, a: (f32, f32), b: (f32, f32), th: f32, rgb: [u8; 3], alp
             cv.blend(x, y, rgb, (c * alpha as f32) as u32);
         }
     }
+}
+
+/// The widest text a card can show, so its width never changes: every digit counts as 0,
+/// "100%" stands in for any percentage and PM for AM.
+fn template(value: &str, label: &str) -> (String, String) {
+    let zeros = |s: &str| s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>();
+    if value.ends_with('%') {
+        let label = if label == "Charging" || label == "Battery" { "Charging" } else { label };
+        return ("000%".into(), label.into());
+    }
+    let (v, l) = (zeros(value), zeros(label));
+    (v.replace("AM", "PM"), l)
 }
 
 /// Shorten `s` with an ellipsis until it fits in `max` pixels.
@@ -373,26 +405,53 @@ fn decode_icon(icon: HICON) -> Option<Icon> {
 }
 
 fn draw_icon(dst: &mut Canvas, ic: &Icon, x: i32, y: i32, size: i32, alpha: u32) {
+    if size <= 0 {
+        return;
+    }
     let (sx, sy) = (ic.w as f32 / size as f32, ic.h as f32 / size as f32);
     let at = |ix: i32, iy: i32| ic.px[(iy.clamp(0, ic.h - 1) * ic.w + ix.clamp(0, ic.w - 1)) as usize];
-    for dy in 0..size {
-        for dx in 0..size {
-            let (fx, fy) = ((dx as f32 + 0.5) * sx - 0.5, (dy as f32 + 0.5) * sy - 0.5);
-            let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
-            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-            let mut ch = [0f32; 4];
-            for (ox, oy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
-                let p = at(x0 + ox, y0 + oy);
-                for (k, shift) in [24, 16, 8, 0].into_iter().enumerate() {
-                    ch[k] += ((p >> shift) & 255) as f32 * wgt;
-                }
+    let bilinear = |fx: f32, fy: f32| -> [f32; 4] {
+        let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let mut ch = [0f32; 4];
+        for (ox, oy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+            let p = at(x0 + ox, y0 + oy);
+            for (k, shift) in [24, 16, 8, 0].into_iter().enumerate() {
+                ch[k] += ((p >> shift) & 255) as f32 * wgt;
             }
-            let [a, r, g, b] = ch.map(|v| (v * alpha as f32 / 255.0) as u32);
-            if a == 0 || x + dx < 0 || y + dy < 0 || x + dx >= dst.w || y + dy >= dst.h {
+        }
+        ch
+    };
+    // Shrinking a big icon by more than ~1.5x needs several samples per pixel or it shimmers.
+    let taps = sx.max(sy).ceil().clamp(1.0, 4.0) as i32;
+    let w = dst.w;
+    for dy in 0..size {
+        let py = y + dy;
+        if py < 0 || py >= dst.h {
+            continue;
+        }
+        for dx in 0..size {
+            let pxl = x + dx;
+            if pxl < 0 || pxl >= w {
                 continue;
             }
-            let w = dst.w;
-            let p = &mut dst.px()[((y + dy) * w + x + dx) as usize];
+            let mut acc = [0f32; 4];
+            for ty in 0..taps {
+                for tx in 0..taps {
+                    let fx = (dx as f32 + (tx as f32 + 0.5) / taps as f32) * sx - 0.5;
+                    let fy = (dy as f32 + (ty as f32 + 0.5) / taps as f32) * sy - 0.5;
+                    let c = bilinear(fx, fy);
+                    for k in 0..4 {
+                        acc[k] += c[k];
+                    }
+                }
+            }
+            let n = (taps * taps) as f32;
+            let [a, r, g, b] = acc.map(|v| (v / n * alpha as f32 / 255.0) as u32);
+            if a == 0 {
+                continue;
+            }
+            let p = &mut dst.px()[(py * w + pxl) as usize];
             *p = over(*p, a, r, g, b);
         }
     }
@@ -403,7 +462,18 @@ fn draw_icon(dst: &mut Canvas, ic: &Icon, x: i32, y: i32, size: i32, alpha: u32)
 #[derive(Clone)]
 struct Item {
     key: String,
+    /// Second icon-cache key, used once a window exists to take the icon from.
+    wkey: String,
     exe: String,
+    /// What to open to start the app (the taskbar shortcut, or the program).
+    launch: String,
+    label: String,
+    /// Program file names that count as this app (lower case).
+    names: Vec<String>,
+    /// Pinned on the Windows taskbar.
+    tb: bool,
+    icon_src: String,
+    icon_idx: i32,
     hwnds: Vec<HWND>,
     pinned: bool,
     active: bool,
@@ -417,6 +487,8 @@ enum Hit {
     Media(u8),
     Chevron,
     Clock,
+    Desktop,
+    TaskView,
 }
 
 #[derive(Default)]
@@ -425,6 +497,21 @@ struct Orig {
     backdrop: bool,
     colors: bool,
     corner: bool,
+}
+
+/// Sizes worked out by the last layout, shared with the per-frame drawing.
+#[derive(Clone, Copy, Default)]
+struct Metrics {
+    s: f32,
+    u: i32,
+    pad: i32,
+    cell: i32,
+    /// Top of the pill inside the canvas.
+    pt: i32,
+    top: bool,
+    max: f32,
+    /// How far a magnified icon rises above the pill.
+    rise: i32,
 }
 
 /// One window shown in the hover preview.
@@ -449,6 +536,17 @@ struct Engine {
     // dock
     dock: HWND,
     canvas: Option<Canvas>,
+    base: Option<Canvas>,
+    glass: HWND,
+    m: Metrics,
+    /// Screen position of the overlay window.
+    lay: (i32, i32),
+    cells: Vec<i32>,
+    scales: Vec<f32>,
+    mouse: Option<i32>,
+    launch: HashMap<String, Instant>,
+    tb_pins: Vec<crate::pins::Pin>,
+    pins_at: Option<Instant>,
     scratch: Option<Canvas>,
     fonts: Option<(HFONT, HFONT, HFONT, u32)>,
     geom: Option<(i32, i32, i32, i32, i32)>,
@@ -499,6 +597,16 @@ impl Engine {
             hooks: Vec::new(),
             dock: null_mut(),
             canvas: None,
+            base: None,
+            glass: null_mut(),
+            m: Metrics::default(),
+            lay: (0, 0),
+            cells: Vec::new(),
+            scales: Vec::new(),
+            mouse: None,
+            launch: HashMap::new(),
+            tb_pins: Vec::new(),
+            pins_at: None,
             scratch: None,
             fonts: None,
             geom: None,
@@ -559,6 +667,7 @@ impl Engine {
         if dock != self.dock_cfg {
             let was = self.dock_cfg.enabled;
             self.dock_cfg = dock;
+            self.pins_at = None;
             self.geom = None;
             self.dirty = true;
             if self.dock_cfg.enabled {
@@ -654,8 +763,25 @@ impl Engine {
             return;
         }
         unsafe {
+            let hinst = GetModuleHandleW(null());
+            // Behind: a plain window that only carries the blur. In front: the layered window that
+            // holds the picture, so icons can rise above the pill with real transparency.
+            self.glass = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                wide("TaskbarStudioGlass").as_ptr(),
+                wide("Taskbar Studio glass").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
             self.dock = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
                 wide("TaskbarStudioDock").as_ptr(),
                 wide("Taskbar Studio dock").as_ptr(),
                 WS_POPUP,
@@ -665,10 +791,14 @@ impl Engine {
                 10,
                 null_mut(),
                 null_mut(),
-                GetModuleHandleW(null()),
+                hinst,
                 null(),
             );
             if self.dock.is_null() {
+                if !self.glass.is_null() {
+                    DestroyWindow(self.glass);
+                    self.glass = null_mut();
+                }
                 return;
             }
         }
@@ -678,9 +808,9 @@ impl Engine {
     }
 
     fn apply_look(&self) {
-        if !self.dock.is_null() {
+        if !self.glass.is_null() {
             let look = self.dock_cfg.look();
-            platform::set_accent(self.dock, look.material, look.abgr());
+            platform::set_accent(self.glass, look.material, look.abgr());
         }
     }
 
@@ -692,14 +822,19 @@ impl Engine {
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
                 self.bar_registered = false;
             }
-            if !self.dock.is_null() {
-                DestroyWindow(self.dock);
-                self.dock = null_mut();
+            for w in [&mut self.dock, &mut self.glass] {
+                if !w.is_null() {
+                    DestroyWindow(*w);
+                    *w = null_mut();
+                }
             }
         }
         self.canvas = None;
+        self.base = None;
         self.geom = None;
         self.hits.clear();
+        self.cells.clear();
+        self.mouse = None;
         self.release_taskbar();
     }
 
@@ -775,6 +910,9 @@ impl Engine {
                 }
                 self.shown = !cover;
                 ShowWindow(self.dock, if cover { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                if !self.glass.is_null() {
+                    ShowWindow(self.glass, if cover || !self.glass_wanted() { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                }
             }
         }
     }
@@ -802,33 +940,94 @@ impl Engine {
         }
         let tasks = running_windows();
         let fg_root = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
-        let mut items: Vec<Item> = self
-            .dock_cfg
-            .pinned
-            .iter()
-            .map(|p| Item { key: p.to_lowercase(), exe: p.clone(), hwnds: Vec::new(), pinned: true, active: false })
-            .collect();
+        if self.dock_cfg.follow_taskbar && self.pins_at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.tb_pins = crate::pins::read();
+            self.pins_at = Some(Instant::now());
+        }
+        let file_name = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_lowercase();
+        let stem = |p: &str| {
+            let f = p.rsplit(['\\', '/']).next().unwrap_or(p);
+            f.rsplit_once('.').map_or(f, |(a, _)| a).to_string()
+        };
+        let mut items: Vec<Item> = Vec::new();
+        if self.dock_cfg.follow_taskbar {
+            for p in &self.tb_pins {
+                let key = p.exe.to_lowercase();
+                items.push(Item {
+                    wkey: format!("{key}#w"),
+                    key,
+                    exe: p.exe.clone(),
+                    launch: p.lnk.clone(),
+                    label: p.label.clone(),
+                    names: p.names.clone(),
+                    tb: true,
+                    icon_src: if p.icon.is_empty() { p.exe.clone() } else { p.icon.clone() },
+                    icon_idx: if p.icon.is_empty() { 0 } else { p.icon_index },
+                    hwnds: Vec::new(),
+                    pinned: true,
+                    active: false,
+                });
+            }
+        }
+        for path in &self.dock_cfg.pinned {
+            let key = path.to_lowercase();
+            if items.iter().any(|i| i.key == key) {
+                continue;
+            }
+            items.push(Item {
+                wkey: format!("{key}#w"),
+                names: vec![file_name(path)],
+                key,
+                exe: path.clone(),
+                launch: path.clone(),
+                label: stem(path),
+                tb: false,
+                icon_src: path.clone(),
+                icon_idx: 0,
+                hwnds: Vec::new(),
+                pinned: true,
+                active: false,
+            });
+        }
+        let pinned = items.len();
         for (hwnd, exe) in tasks {
             let uwp = exe.to_lowercase().ends_with("applicationframehost.exe");
             let key = if uwp { format!("uwp:{}", hwnd as usize) } else { exe.to_lowercase() };
+            let name = file_name(&exe);
             let at = match items.iter().position(|i| i.key == key) {
                 Some(i) => i,
-                None => {
-                    if !self.order.contains(&key) {
-                        self.order.push(key.clone());
+                // A pin that starts the app through a launcher (Discord's Update.exe) still owns its windows.
+                None => match (!uwp).then(|| items[..pinned].iter().position(|i| i.names.contains(&name))).flatten() {
+                    Some(i) => i,
+                    None => {
+                        if !self.order.contains(&key) {
+                            self.order.push(key.clone());
+                        }
+                        items.push(Item {
+                            wkey: format!("{key}#w"),
+                            key,
+                            names: vec![name],
+                            label: stem(&exe),
+                            launch: exe.clone(),
+                            icon_src: exe.clone(),
+                            icon_idx: 0,
+                            exe: exe.clone(),
+                            tb: false,
+                            hwnds: Vec::new(),
+                            pinned: false,
+                            active: false,
+                        });
+                        items.len() - 1
                     }
-                    items.push(Item { key, exe: exe.clone(), hwnds: Vec::new(), pinned: false, active: false });
-                    items.len() - 1
-                }
+                },
             };
             items[at].active |= hwnd == fg_root;
             items[at].hwnds.push(hwnd);
         }
-        let pinned = self.dock_cfg.pinned.len();
         let order = &self.order;
         items[pinned..].sort_by_key(|i| order.iter().position(|k| *k == i.key));
         // Icons are decoded once per program; keep the caches bounded.
-        if self.icons.len() > 200 {
+        if self.icons.len() > 400 {
             self.icons.clear();
         }
         if self.order.len() > 200 {
@@ -836,8 +1035,19 @@ impl Engine {
         }
         for it in &items {
             if !self.icons.contains_key(&it.key) {
-                let icon = icon_for(&it.exe, it.hwnds.first().copied());
+                let icon = icon_for(&it.icon_src, it.icon_idx, it.hwnds.first().copied());
                 self.icons.insert(it.key.clone(), icon);
+            }
+            // Store apps and programs without a file icon: take it from their window once it exists.
+            if self.icons.get(&it.key).is_some_and(|i| i.is_none()) && !it.hwnds.is_empty() && !self.icons.contains_key(&it.wkey) {
+                let icon = icon_for("", 0, it.hwnds.first().copied());
+                self.icons.insert(it.wkey.clone(), icon);
+            }
+        }
+        // An app that has opened its first window no longer hops.
+        for it in &items {
+            if !it.hwnds.is_empty() {
+                self.launch.remove(&it.key);
             }
         }
         let sig = format!(
@@ -932,6 +1142,8 @@ impl Engine {
         (fonts.0, fonts.1, fonts.2)
     }
 
+    /// Lay the dock out and draw everything that does not move (the pill, buttons, cards) into
+    /// the base layer, then draw the icons on top.
     fn paint(&mut self) {
         if self.dock.is_null() {
             return;
@@ -945,101 +1157,116 @@ impl Engine {
         }
         let Some(mut scratch) = self.scratch.take() else { return };
         let px = |v: f32| (v * s).round() as i32;
-        let (u, pad, cell, gap) = (px(d.size.icon() as f32), px(10.0), px(d.size.icon() as f32 + 14.0), px(14.0));
-        let (card_pad, gap2) = (px(14.0), px(8.0));
-        let widths: Vec<i32> = self.blocks.iter().map(|(v, l)| text_w(&scratch, big, v).max(text_w(&scratch, small, l)) + 2 * card_pad).collect();
-        let cells_w = cell * (1 + self.items.len() as i32);
+        let u = px(d.size.icon() as f32);
+        let (pad, cell, gap) = (px(10.0), u + px(14.0), px(14.0));
+        let (card_pad, gap2, qw) = (px(14.0), px(8.0), px(34.0));
+        // Cards keep one width whatever the digits are (9% -> 10%, 1:11 -> 12:34).
+        let widths: Vec<i32> = self
+            .blocks
+            .iter()
+            .map(|(v, l)| {
+                let (tv, tl) = template(v, l);
+                text_w(&scratch, big, &tv).max(text_w(&scratch, small, &tl)) + 2 * card_pad
+            })
+            .collect();
         let h = u + 2 * pad;
         let card_h = h - pad;
-        let chevron_w = if d.widgets.tray { card_h } else { 0 };
-        let n_right = d.widgets.tray as i32 + widths.len() as i32;
-        let right_w = if n_right == 0 { 0 } else { gap + chevron_w + widths.iter().sum::<i32>() + gap2 * (n_right - 1) };
+        let wd = &d.widgets;
+        let chevron_w = if wd.tray { card_h } else { 0 };
+        let quick = wd.desktop as i32 + wd.taskview as i32;
+        let n_right = quick + wd.tray as i32 + widths.len() as i32;
+        let right_w = if n_right == 0 { 0 } else { gap + quick * qw + chevron_w + widths.iter().sum::<i32>() + gap2 * (wd.tray as i32 + widths.len() as i32 - 1).max(0) };
         let mw = px(28.0);
-        let shelf_w = if d.widgets.shelf { cell } else { 0 };
-        let music_w = if d.widgets.music { 3 * mw } else { 0 };
+        let cells_w = cell * (1 + self.items.len() as i32);
+        let shelf_w = if wd.shelf { cell } else { 0 };
+        let music_w = if wd.music { 3 * mw } else { 0 };
         let w = pad + cells_w + shelf_w + music_w + right_w + pad;
+        // Room above the pill for magnified icons, name tags and the launch hop.
+        let max = d.magnify as f32 / 100.0;
+        let rise = (u as f32 * (max - 1.0)).round() as i32;
+        let head = rise + px(40.0);
+        let side = px(12.0);
+        let top_edge = d.edge == Edge::Top;
+        let (cw, ch) = (w + 2 * side, h + head);
+        let pt = if top_edge { 0 } else { head };
         let margin = px(8.0);
-        let mon_w = mon.right - mon.left;
-        let x = mon.left + (mon_w - w) / 2;
-        // With the Windows taskbar kept, the dock floats just above it.
         let mut area = mon;
-        if d.taskbar == TaskbarMode::Keep && d.edge == Edge::Bottom {
+        if d.taskbar == TaskbarMode::Keep && !top_edge {
             area.bottom = taskbar_top(mon);
         }
-        let y = if d.edge == Edge::Top { mon.top + margin } else { area.bottom - margin - h };
+        let x = mon.left + (mon.right - mon.left - w) / 2;
+        let y = if top_edge { mon.top + margin } else { area.bottom - margin - h };
         let radius = px(d.radius as f32).min(h / 2);
         let want = (x, y, w, h, radius);
-        if self.geom != Some(want) || self.canvas.as_ref().is_none_or(|c| c.w != w || c.h != h) {
+        self.m = Metrics { s, u, pad, cell, pt, top: top_edge, max, rise };
+        if self.geom != Some(want) || self.canvas.as_ref().is_none_or(|c| c.w != cw || c.h != ch) {
             self.geom = Some(want);
-            self.canvas = Canvas::new(w, h);
+            self.lay = (x - side, y - pt);
+            self.canvas = Canvas::new(cw, ch);
+            self.base = Canvas::new(cw, ch);
             unsafe {
-                // The window is created hidden; this is what makes it appear.
-                SetWindowPos(self.dock, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | if self.shown { SWP_SHOWWINDOW } else { 0 });
-                let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-                if SetWindowRgn(self.dock, region, 1) == 0 {
-                    DeleteObject(region);
+                let show = if self.shown { SWP_SHOWWINDOW } else { 0 };
+                // The overlay (icons, text) sits above the glass (blur behind the pill).
+                SetWindowPos(self.dock, HWND_TOPMOST, self.lay.0, self.lay.1, cw, ch, SWP_NOACTIVATE | show);
+                if !self.glass.is_null() {
+                    let glass_show = if self.glass_wanted() && self.shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                    SetWindowPos(self.glass, self.dock, x, y, w, h, SWP_NOACTIVATE | glass_show);
+                    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+                    if SetWindowRgn(self.glass, region, 1) == 0 {
+                        DeleteObject(region);
+                    }
                 }
             }
             self.reserve_space(area, h + 2 * margin);
         }
-        let Some(mut cv) = self.canvas.take() else {
+        let Some(mut cv) = self.base.take() else {
             self.scratch = Some(scratch);
             return;
         };
         cv.clear();
         let light = d.light_text();
         let ink: [u8; 3] = if light { [255, 255, 255] } else { [22, 24, 34] };
-        if d.material == Material::Solid {
-            cv.rrect(0, 0, w, h, radius as f32, d.color, 255);
-        }
-        cv.ring(0, 0, w, h, radius as f32, (s).max(1.0), ink, if light { 46 } else { 38 });
+        let left = side;
+        // The pill. Blur and Acrylic get their blur from the glass window behind; the rest is drawn here.
+        let (fill, alpha): ([u8; 3], u32) = match d.material {
+            Material::Solid => (d.color, 255),
+            Material::Tinted | Material::Blur => (d.color, d.tint as u32 * 255 / 100),
+            Material::Windows => ([32, 32, 36], 215),
+            Material::Acrylic | Material::Clear => (d.color, 0),
+        };
+        // Never fully transparent, or mouse clicks would fall through the gaps.
+        cv.rrect(left, pt, w, h, radius as f32, fill, alpha.max(3));
+        cv.gloss(left, pt, w, h, radius as f32, if light { 30 } else { 70 });
+        cv.ring(left, pt, w, h, radius as f32, s.max(1.0), ink, if light { 52 } else { 40 });
 
         self.hits.clear();
-        let mut cx = pad;
-        let hover_bg = |cv: &mut Canvas, x: i32| cv.rrect(x, pad / 2, cell, h - pad, px(10.0) as f32, ink, 30);
+        self.cells.clear();
+        let mut cx = left + pad;
+        let hover_bg = |cv: &mut Canvas, x: i32, wd: i32| cv.rrect(x, pt + pad / 2, wd, h - pad, px(10.0) as f32, ink, 30);
         // Start button: four squares in the accent colour.
         if self.hover == Some(Hit::Start) {
-            hover_bg(&mut cv, cx);
+            hover_bg(&mut cv, cx, cell);
         }
         let q = u * 40 / 100;
-        let (ox, oy) = (cx + (cell - 2 * q - px(3.0)) / 2, pad + (u - 2 * q - px(3.0)) / 2);
+        let (ox, oy) = (cx + (cell - 2 * q - px(3.0)) / 2, pt + pad + (u - 2 * q - px(3.0)) / 2);
         for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             cv.rrect(ox + i * (q + px(3.0)), oy + j * (q + px(3.0)), q, q, px(2.0) as f32, d.accent, 255);
         }
-        self.hits.push(([cx, 0, cx + cell, h], Hit::Start));
+        self.hits.push(([cx, pt, cx + cell, pt + h], Hit::Start));
         cx += cell;
-        for (i, it) in self.items.iter().enumerate() {
-            if self.hover == Some(Hit::App(i)) {
-                hover_bg(&mut cv, cx);
-            } else if it.active {
-                cv.rrect(cx, pad / 2, cell, h - pad, px(10.0) as f32, ink, 18);
-            }
-            if let Some(Some(ic)) = self.icons.get(&it.key) {
-                draw_icon(&mut cv, ic, cx + (cell - u) / 2, pad, u, if it.hwnds.is_empty() { 200 } else { 255 });
-            }
-            if !it.hwnds.is_empty() {
-                let (dw, dh) = (if it.active { px(14.0) } else { px(5.0) }, px(3.0).max(2));
-                cv.rrect(cx + (cell - dw) / 2, pad + u + (pad - dh) / 2 + 1, dw, dh, dh as f32 / 2.0, d.accent, 255);
-            }
-            if let Some((key, pct, _)) = &self.note {
-                if *key == it.key {
-                    let label = format!("{pct}%");
-                    let tw = text_w(&scratch, small, &label);
-                    let (bw, bh) = (tw + px(10.0), px(16.0));
-                    cv.rrect(cx + (cell - bw) / 2, pad + (u - bh) / 2, bw, bh, bh as f32 / 2.0, [0, 0, 0], 200);
-                    draw_text(&mut cv, &mut scratch, small, &label, cx + (cell - tw) / 2, pad + (u - px(13.0)) / 2, [255, 255, 255], 255);
-                }
-            }
-            self.hits.push(([cx, 0, cx + cell, h], Hit::App(i)));
+        // Apps are drawn per frame (they grow under the mouse); only their slots are laid out here.
+        for i in 0..self.items.len() {
+            self.cells.push(cx + cell / 2);
+            self.hits.push(([cx, 0, cx + cell, ch], Hit::App(i)));
             cx += cell;
         }
-        if d.widgets.shelf {
+        if wd.shelf {
             if self.hover == Some(Hit::Shelf) {
-                hover_bg(&mut cv, cx);
+                hover_bg(&mut cv, cx, cell);
             }
             // A small folder: tab and body.
             let (fw, fh) = (u * 62 / 100, u * 46 / 100);
-            let (fx, fy) = (cx + (cell - fw) / 2, pad + (u - fh) / 2 + px(2.0));
+            let (fx, fy) = (cx + (cell - fw) / 2, pt + pad + (u - fh) / 2 + px(2.0));
             cv.rrect(fx, fy - px(3.0), fw * 2 / 5, px(6.0), px(2.0) as f32, d.accent, 200);
             cv.rrect(fx, fy, fw, fh, px(3.0) as f32, d.accent, 255);
             if !self.shelf.is_empty() {
@@ -1047,16 +1274,16 @@ impl Engine {
                 let tw = text_w(&scratch, small, &label);
                 draw_text(&mut cv, &mut scratch, small, &label, fx + (fw - tw) / 2, fy + (fh - px(13.0)) / 2, if d.accent.iter().map(|&c| c as u32).sum::<u32>() > 450 { [20, 22, 30] } else { [255, 255, 255] }, 255);
             }
-            self.hits.push(([cx, 0, cx + cell, h], Hit::Shelf));
+            self.hits.push(([cx, pt, cx + cell, pt + h], Hit::Shelf));
             cx += cell;
         }
-        if d.widgets.music {
+        if wd.music {
             let g = px(6.0) as f32;
             for k in 0..3u8 {
                 if self.hover == Some(Hit::Media(k)) {
-                    cv.rrect(cx, pad / 2, mw, h - pad, px(10.0) as f32, ink, 30);
+                    hover_bg(&mut cv, cx, mw);
                 }
-                let (gx, gy) = (cx as f32 + mw as f32 / 2.0, h as f32 / 2.0);
+                let (gx, gy) = (cx as f32 + mw as f32 / 2.0, (pt + h / 2) as f32);
                 match k {
                     0 => {
                         cv.rrect((gx - g) as i32 - 1, (gy - g) as i32, px(2.0).max(2), (2.0 * g) as i32, 0.0, ink, 255);
@@ -1068,33 +1295,54 @@ impl Engine {
                         tri(&mut cv, [(gx - g, gy - g), (gx - g, gy + g), (gx + g - 3.0, gy)], ink);
                     }
                 }
-                self.hits.push(([cx, 0, cx + mw, h], Hit::Media(k)));
+                self.hits.push(([cx, pt, cx + mw, pt + h], Hit::Media(k)));
                 cx += mw;
             }
         }
         if n_right > 0 {
-            cv.rrect(cx + gap / 2, pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
+            cv.rrect(cx + gap / 2, pt + pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
             cx += gap;
             let card_r = px(12.0) as f32;
-            if d.widgets.tray {
+            let (gy, st) = ((pt + h / 2) as f32, 1.4 * s);
+            for (on, hit) in [(wd.desktop, Hit::Desktop), (wd.taskview, Hit::TaskView)] {
+                if !on {
+                    continue;
+                }
+                if self.hover == Some(hit) {
+                    hover_bg(&mut cv, cx, qw);
+                }
+                let gx = cx as f32 + qw as f32 / 2.0;
+                if hit == Hit::Desktop {
+                    // A screen with a stand.
+                    cv.ring((gx - 8.0 * s) as i32, (gy - 7.0 * s) as i32, (16.0 * s) as i32, (11.0 * s) as i32, 2.5 * s, st, ink, 225);
+                    cv.rrect((gx - 4.0 * s) as i32, (gy + 6.0 * s) as i32, (8.0 * s) as i32, (1.6 * s).max(1.0) as i32, 0.8 * s, ink, 200);
+                } else {
+                    // Two stacked windows.
+                    cv.ring((gx - 8.0 * s) as i32, (gy - 7.0 * s) as i32, (11.0 * s) as i32, (8.0 * s) as i32, 2.0 * s, st, ink, 150);
+                    cv.ring((gx - 3.0 * s) as i32, (gy - 2.0 * s) as i32, (11.0 * s) as i32, (8.0 * s) as i32, 2.0 * s, st, ink, 235);
+                }
+                self.hits.push(([cx, pt, cx + qw, pt + h], hit));
+                cx += qw;
+            }
+            if wd.tray {
                 let hot = self.hover == Some(Hit::Chevron);
-                cv.rrect(cx, pad / 2, chevron_w, card_h, card_r, ink, if hot { 34 } else { 14 });
-                cv.ring(cx, pad / 2, chevron_w, card_h, card_r, s.max(1.0), ink, 34);
-                let (mx, my, a) = (cx as f32 + chevron_w as f32 / 2.0, h as f32 / 2.0 + 1.0 * s, 5.0 * s);
+                cv.rrect(cx, pt + pad / 2, chevron_w, card_h, card_r, ink, if hot { 34 } else { 14 });
+                cv.ring(cx, pt + pad / 2, chevron_w, card_h, card_r, s.max(1.0), ink, 34);
+                let (mx, my, a) = (cx as f32 + chevron_w as f32 / 2.0, gy + 1.0 * s, 5.0 * s);
                 seg(&mut cv, (mx - a, my + a / 2.0), (mx, my - a / 2.0), 1.6 * s, ink, 230);
                 seg(&mut cv, (mx, my - a / 2.0), (mx + a, my + a / 2.0), 1.6 * s, ink, 230);
-                self.hits.push(([cx, 0, cx + chevron_w, h], Hit::Chevron));
+                self.hits.push(([cx, pt, cx + chevron_w, pt + h], Hit::Chevron));
                 cx += chevron_w + if self.blocks.is_empty() { 0 } else { gap2 };
             }
-            let clock_on = d.widgets.clock || d.widgets.date;
+            let clock_on = wd.clock || wd.date;
             let count = self.blocks.len();
             for (k, ((value, label), bw)) in self.blocks.iter().zip(&widths).enumerate() {
                 let is_clock = k == 0 && clock_on;
                 let hot = is_clock && self.hover == Some(Hit::Clock);
-                cv.rrect(cx, pad / 2, *bw, card_h, card_r, ink, if hot { 34 } else { 14 });
-                cv.ring(cx, pad / 2, *bw, card_h, card_r, s.max(1.0), ink, 34);
+                cv.rrect(cx, pt + pad / 2, *bw, card_h, card_r, ink, if hot { 34 } else { 14 });
+                cv.ring(cx, pt + pad / 2, *bw, card_h, card_r, s.max(1.0), ink, 34);
                 let (vh, lh) = (px(17.0), if label.is_empty() { 0 } else { px(13.0) });
-                let top = pad / 2 + (card_h - vh - lh) / 2;
+                let top = pt + pad / 2 + (card_h - vh - lh) / 2;
                 let vw = text_w(&scratch, big, value);
                 draw_text(&mut cv, &mut scratch, big, value, cx + (*bw - vw) / 2, top, ink, 255);
                 if lh > 0 {
@@ -1102,14 +1350,147 @@ impl Engine {
                     draw_text(&mut cv, &mut scratch, small, label, cx + (*bw - lw) / 2, top + vh, ink, 150);
                 }
                 if is_clock {
-                    self.hits.push(([cx, 0, cx + *bw, h], Hit::Clock));
+                    self.hits.push(([cx, pt, cx + *bw, pt + h], Hit::Clock));
                 }
                 cx += *bw + if k + 1 < count { gap2 } else { 0 };
             }
         }
-        self.canvas = Some(cv);
+        self.base = Some(cv);
         self.scratch = Some(scratch);
-        self.present();
+        self.scales.resize(self.items.len(), 1.0);
+        self.frame();
+    }
+
+    /// Redraw only what moves: the app icons (with magnification, hop and name tag).
+    fn frame(&mut self) {
+        let m = self.m;
+        let (Some(mut cv), Some(base), Some(mut scratch)) = (self.canvas.take(), self.base.take(), self.scratch.take()) else { return };
+        let (_, dpi) = primary_monitor();
+        let (_, small, mid) = self.ensure_fonts(dpi as f32 / 96.0, dpi);
+        cv.px().copy_from_slice(base.pixels());
+        let d = &self.dock_cfg;
+        let light = d.light_text();
+        let ink: [u8; 3] = if light { [255, 255, 255] } else { [22, 24, 34] };
+        let px = |v: f32| (v * m.s).round() as i32;
+        let floor = m.pt + m.pad + m.u; // bottom of an icon at normal size
+        let mut label: Option<(String, i32, i32)> = None;
+        for (i, it) in self.items.iter().enumerate() {
+            let Some(&cxm) = self.cells.get(i) else { break };
+            let sc = self.scales.get(i).copied().unwrap_or(1.0);
+            let size = (m.u as f32 * sc).round() as i32;
+            let hop = match self.launch.get(&it.key) {
+                Some(t) if d.bounce => {
+                    let ph = (t.elapsed().as_secs_f32() / 0.62).fract();
+                    let p = (ph / 0.8).min(1.0);
+                    (4.0 * p * (1.0 - p) * m.u as f32 * 0.55) as i32
+                }
+                _ => 0,
+            };
+            let top = if m.top { m.pt + m.pad + hop } else { floor - size - hop };
+            let faded = if it.hwnds.is_empty() && !self.launch.contains_key(&it.key) { 215 } else { 255 };
+            if let Some(ic) = self.icon_of(it) {
+                draw_icon(&mut cv, ic, cxm - size / 2, top, size, faded);
+            } else {
+                cv.rrect(cxm - size / 2, top, size, size, size as f32 * 0.22, ink, 40);
+            }
+            if !it.hwnds.is_empty() {
+                let (dw, dh) = (if it.active { px(14.0) } else { px(5.0) }, px(3.0).max(2));
+                let dot_y = m.pt + m.pad + m.u + (m.pad - dh) / 2 + 1;
+                if it.active {
+                    cv.rrect(cxm - dw / 2, dot_y, dw, dh, dh as f32 / 2.0, d.accent, 255);
+                } else {
+                    cv.rrect(cxm - dw / 2, dot_y, dw, dh, dh as f32 / 2.0, ink, 150);
+                }
+            }
+            if let Some((key, pct, _)) = &self.note {
+                if *key == it.key {
+                    let text = format!("{pct}%");
+                    let tw = text_w(&scratch, small, &text);
+                    let (bw, bh) = (tw + px(10.0), px(16.0));
+                    let mid_y = top + size / 2;
+                    cv.rrect(cxm - bw / 2, mid_y - bh / 2, bw, bh, bh as f32 / 2.0, [0, 0, 0], 200);
+                    draw_text(&mut cv, &mut scratch, small, &text, cxm - tw / 2, mid_y - px(13.0) / 2, [255, 255, 255], 255);
+                }
+            }
+            if d.labels && self.hover == Some(Hit::App(i)) && !self.pv_visible() {
+                label = Some((if it.label.is_empty() { it.exe.clone() } else { it.label.clone() }, cxm, if m.top { top + size } else { top }));
+            }
+        }
+        if let Some((text, cxm, edge)) = label {
+            let text = fit_text(&scratch, mid, &text, px(260.0));
+            let tw = text_w(&scratch, mid, &text);
+            let (lw, lh) = (tw + px(22.0), px(26.0));
+            let lx = (cxm - lw / 2).clamp(px(2.0), (cv.w - lw - px(2.0)).max(px(2.0)));
+            let ly = if m.top { edge + px(8.0) } else { edge - px(8.0) - lh };
+            cv.rrect(lx, ly, lw, lh, lh as f32 / 2.0, [22, 23, 30], 235);
+            cv.ring(lx, ly, lw, lh, lh as f32 / 2.0, m.s.max(1.0), [255, 255, 255], 40);
+            draw_text(&mut cv, &mut scratch, mid, &text, lx + (lw - tw) / 2, ly + (lh - px(16.0)) / 2, [255, 255, 255], 245);
+        }
+        self.present_layered(&cv);
+        self.canvas = Some(cv);
+        self.base = Some(base);
+        self.scratch = Some(scratch);
+    }
+
+    /// One animation step (about 60 per second while something moves). True while more are needed.
+    fn anim_step(&mut self) -> bool {
+        let n = self.items.len();
+        self.scales.resize(n, 1.0);
+        let m = self.m;
+        let mut moving = false;
+        for i in 0..n {
+            let target = match (self.mouse, self.cells.get(i)) {
+                (Some(mx), Some(&c)) if m.max > 1.0 && m.cell > 0 => {
+                    let dist = (mx - c) as f32 / m.cell as f32;
+                    1.0 + (m.max - 1.0) * (-(dist * dist) / 0.72).exp()
+                }
+                _ => 1.0,
+            };
+            let cur = &mut self.scales[i];
+            if (target - *cur).abs() > 0.004 {
+                *cur += (target - *cur) * 0.4;
+                moving = true;
+            } else {
+                *cur = target;
+            }
+        }
+        let before = self.launch.len();
+        self.launch.retain(|_, t| t.elapsed() < Duration::from_secs(12));
+        let hopping = !self.launch.is_empty() && self.dock_cfg.bounce;
+        if moving || hopping || self.launch.len() != before {
+            self.frame();
+        }
+        moving || hopping
+    }
+
+    fn start_anim(&self) {
+        if !self.dock.is_null() {
+            unsafe {
+                SetTimer(self.dock, 4, 16, None);
+            }
+        }
+    }
+
+    fn icon_of(&self, it: &Item) -> Option<&Icon> {
+        self.icons.get(&it.key).and_then(|o| o.as_ref()).or_else(|| self.icons.get(&it.wkey).and_then(|o| o.as_ref()))
+    }
+
+    fn glass_wanted(&self) -> bool {
+        matches!(self.dock_cfg.material, Material::Blur | Material::Acrylic)
+    }
+
+    /// Hand the finished picture to Windows with per-pixel transparency.
+    fn present_layered(&self, cv: &Canvas) {
+        if self.dock.is_null() {
+            return;
+        }
+        unsafe {
+            let mut dst = POINT { x: self.lay.0, y: self.lay.1 };
+            let mut size = SIZE { cx: cv.w, cy: cv.h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            UpdateLayeredWindow(self.dock, null_mut(), &mut dst, &mut size, cv.dc, &src, 0, &blend, ULW_ALPHA);
+        }
     }
 
     // ------------------------------------------------------- hover preview
@@ -1243,10 +1624,12 @@ impl Engine {
         let rows = (n + cols - 1) / cols;
         let cell_h = px(PV_TITLE + PV_H);
         let (w, h) = (pad * 2 + cols * tw + (cols - 1) * gap, pad * 2 + rows * cell_h + (rows - 1) * gap);
-        let anchor = self.hits.iter().find(|(_, hit)| *hit == Hit::App(i)).map(|(r, _)| dx + (r[0] + r[2]) / 2).unwrap_or(dx + dw / 2);
+        let anchor = self.hits.iter().find(|(_, hit)| *hit == Hit::App(i)).map(|(r, _)| self.lay.0 + (r[0] + r[2]) / 2).unwrap_or(dx + dw / 2);
         let margin = px(8.0);
         let x = (anchor - w / 2).min(mon.right - margin - w).max(mon.left + margin);
-        let y = if self.dock_cfg.edge == Edge::Top { dy + dh + margin } else { dy - margin - h };
+        // Just above the icons when they are magnified.
+        let rise = self.m.rise + px(4.0);
+        let y = if self.dock_cfg.edge == Edge::Top { dy + dh + rise + margin } else { dy - rise - margin - h };
         let radius = px(16.0);
         unsafe {
             if self.pv.is_null() {
@@ -1267,8 +1650,6 @@ impl Engine {
                 if self.pv.is_null() {
                     return;
                 }
-                let look = self.dock_cfg.look();
-                platform::set_accent(self.pv, look.material, look.abgr());
             }
             SetWindowPos(self.pv, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
@@ -1325,9 +1706,17 @@ impl Engine {
         cv.clear();
         let (w, h) = (cv.w, cv.h);
         let radius = px(16.0);
-        if d.material == Material::Solid {
-            cv.rrect(0, 0, w, h, radius as f32, d.color, 255);
-        }
+        // Opaque: a plain window shows GDI pixels as they are, so a see-through background would
+        // come out black. A dark (or light) shade of the dock's colour looks right and is reliable.
+        let bg = match d.material {
+            Material::Solid => d.color,
+            _ => {
+                let (base, k): ([u32; 3], u32) = if light { ([14, 15, 22], 74) } else { ([246, 247, 251], 70) };
+                let c = d.color.map(u32::from);
+                [0, 1, 2].map(|i| ((c[i] * (100 - k) + base[i] * k) / 100) as u8)
+            }
+        };
+        cv.rrect(0, 0, w, h, radius as f32, bg, 255);
         cv.ring(0, 0, w, h, radius as f32, s.max(1.0), ink, if light { 46 } else { 38 });
         let (title_h, ic, close) = (px(PV_TITLE), px(16.0), px(PV_CLOSE));
         for (k, win) in self.pv_wins.iter().enumerate() {
@@ -1404,16 +1793,6 @@ impl Engine {
         self.hide_preview();
     }
 
-    fn present(&self) {
-        if let (Some(cv), false) = (&self.canvas, self.dock.is_null()) {
-            unsafe {
-                let dc = GetDC(self.dock);
-                BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
-                ReleaseDC(self.dock, dc);
-            }
-        }
-    }
-
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|(_, h)| *h)
     }
@@ -1422,7 +1801,9 @@ impl Engine {
         let Some(it) = self.items.get(i).cloned() else { return };
         unsafe {
             if it.hwnds.is_empty() {
-                platform::open(&it.exe);
+                platform::open(if it.launch.is_empty() { &it.exe } else { &it.launch });
+                self.launch.insert(it.key.clone(), Instant::now());
+                self.start_anim();
                 return;
             }
             let fg = GetAncestor(GetForegroundWindow(), GA_ROOT);
@@ -1730,8 +2111,26 @@ fn running_windows() -> Vec<(HWND, String)> {
     out
 }
 
-fn icon_for(exe: &str, hwnd: Option<HWND>) -> Option<Icon> {
+fn icon_for(exe: &str, index: i32, hwnd: Option<HWND>) -> Option<Icon> {
     unsafe {
+        if !exe.is_empty() {
+            // Ask for a big icon so it stays sharp when the dock magnifies it.
+            let mut handle: HICON = null_mut();
+            let mut id = 0u32;
+            let got = PrivateExtractIconsW(wide(exe).as_ptr(), index, 96, 96, &mut handle, &mut id, 1, 0);
+            if got == 1 && !handle.is_null() {
+                let icon = decode_icon(handle);
+                DestroyIcon(handle);
+                if icon.is_some() {
+                    return icon;
+                }
+            }
+        } else {
+            let h = hwnd?;
+            let mut out = 0usize;
+            SendMessageTimeoutW(h, WM_GETICON, ICON_BIG as usize, 0, SMTO_ABORTIFHUNG, 80, &mut out);
+            return if out != 0 { decode_icon(out as HICON) } else { None };
+        }
         let mut info: SHFILEINFOW = zeroed();
         let ok = SHGetFileInfoW(wide(exe).as_ptr(), FILE_ATTRIBUTE_NORMAL, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
         if ok != 0 && !info.hIcon.is_null() {
@@ -1807,27 +2206,32 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
+                // A layered window is drawn by UpdateLayeredWindow; there is nothing to paint here.
                 let mut ps: PAINTSTRUCT = zeroed();
-                let dc = BeginPaint(hwnd, &mut ps);
-                with(|e| {
-                    if let Some(cv) = &e.canvas {
-                        BitBlt(dc, 0, 0, cv.w, cv.h, cv.dc, 0, 0, SRCCOPY);
-                    }
-                });
+                BeginPaint(hwnd, &mut ps);
                 EndPaint(hwnd, &ps);
                 return 0;
             }
             WM_MOUSEMOVE => {
                 with(|e| {
                     let hover = e.hit_at(x, y);
+                    e.mouse = Some(x);
+                    e.start_anim();
                     if !e.tracking {
                         let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                         TrackMouseEvent(&mut t);
                         e.tracking = true;
                     }
                     if hover != e.hover {
+                        // Hover colours of the buttons live in the base layer; app icons only need a new frame.
+                        let in_base = |h: Option<Hit>| !matches!(h, None | Some(Hit::App(_)));
+                        let redo_base = in_base(e.hover) || in_base(hover);
                         e.hover = hover;
-                        e.paint();
+                        if redo_base {
+                            e.paint();
+                        } else {
+                            e.frame();
+                        }
                         e.on_hover_change();
                     }
                 });
@@ -1839,14 +2243,22 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     // Cancel a preview that has not opened yet; an open one closes by itself
                     // once the mouse is away from both windows.
                     KillTimer(e.dock, 2);
-                    if e.hover.take().is_some() {
-                        e.paint();
+                    e.mouse = None;
+                    e.start_anim();
+                    if let Some(old) = e.hover.take() {
+                        if matches!(old, Hit::App(_)) { e.frame() } else { e.paint() }
                     }
                 });
                 return 0;
             }
             WM_TIMER => {
-                with(|e| e.pv_timer(wp));
+                if wp == 4 {
+                    if with(|e| e.anim_step()) != Some(true) {
+                        KillTimer(hwnd, 4);
+                    }
+                } else {
+                    with(|e| e.pv_timer(wp));
+                }
                 return 0;
             }
             WM_MOUSEWHEEL => {
@@ -1893,6 +2305,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     // Windows' own shortcuts: quick settings (Win+A) and calendar (Win+N).
                     Some(Hit::Chevron) => win_combo(b'A'),
+                    Some(Hit::Desktop) => win_combo(b'D'),
+                    Some(Hit::TaskView) => win_combo(0x09),
                     Some(Hit::Clock) => win_combo(b'N'),
                     None => {}
                 });
@@ -1932,6 +2346,24 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// The blur window never takes input; the layered window above it does.
+unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_ERASEBKGND => 1,
+            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
     }
 }
 
@@ -2086,7 +2518,7 @@ fn dock_menu(owner: HWND, item: Option<Item>) {
     let top = with(|e| e.dock_cfg.edge == Edge::Top).unwrap_or(false);
     let mut entries: Vec<(u32, &str)> = Vec::new();
     if let Some(it) = &item {
-        if it.pinned || !it.key.starts_with("uwp:") {
+        if !it.tb && (it.pinned || !it.key.starts_with("uwp:")) {
             entries.push((1, if it.pinned { "Unpin from dock" } else { "Pin to dock" }));
         }
         if !it.hwnds.is_empty() {
@@ -2150,7 +2582,7 @@ pub fn run() {
         std::panic::set_hook(Box::new(|_| platform::release_taskbar()));
 
         let hinst = GetModuleHandleW(null());
-        let procs: [(&str, WNDPROC); 3] = [("TaskbarStudioMsg", Some(msg_proc)), ("TaskbarStudioDock", Some(dock_proc)), ("TaskbarStudioPreview", Some(pv_proc))];
+        let procs: [(&str, WNDPROC); 4] = [("TaskbarStudioMsg", Some(msg_proc)), ("TaskbarStudioDock", Some(dock_proc)), ("TaskbarStudioGlass", Some(glass_proc)), ("TaskbarStudioPreview", Some(pv_proc))];
         for (name, proc_) in procs {
             let class = WNDCLASSW {
                 style: 0,

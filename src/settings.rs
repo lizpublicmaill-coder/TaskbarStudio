@@ -207,11 +207,15 @@ pub struct Widgets {
     pub tray: bool,
     /// Show the open windows of an app when the mouse rests on its icon.
     pub previews: bool,
+    /// Show-desktop button (Win+D).
+    pub desktop: bool,
+    /// Task-view button (Win+Tab).
+    pub taskview: bool,
 }
 
 impl Default for Widgets {
     fn default() -> Self {
-        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true, tray: true, previews: true }
+        Self { clock: true, date: true, cpu: true, memory: true, battery: false, seconds: false, clock24: true, music: true, shelf: true, tray: true, previews: true, desktop: true, taskview: false }
     }
 }
 
@@ -237,8 +241,16 @@ pub struct Dock {
     /// Keep maximised windows from covering the dock.
     pub reserve: bool,
     pub widgets: Widgets,
-    /// Full paths of pinned programs.
+    /// Full paths of pinned programs (added after the ones taken from the Windows taskbar).
     pub pinned: Vec<String>,
+    /// Show the apps pinned on the Windows taskbar, in the same order.
+    pub follow_taskbar: bool,
+    /// Largest icon size under the mouse, in percent (100 = no magnification).
+    pub magnify: u8,
+    /// Icons hop while an app is starting.
+    pub bounce: bool,
+    /// Name tag above the icon under the mouse.
+    pub labels: bool,
 }
 
 impl Default for Dock {
@@ -247,7 +259,7 @@ impl Default for Dock {
             enabled: false,
             edge: Edge::Bottom,
             size: DockSize::Medium,
-            material: Material::Acrylic,
+            material: Material::Blur,
             color: [120, 130, 170],
             tint: 22,
             accent: ACCENTS[0],
@@ -256,6 +268,10 @@ impl Default for Dock {
             reserve: true,
             widgets: Widgets::default(),
             pinned: Vec::new(),
+            follow_taskbar: true,
+            magnify: 150,
+            bounce: true,
+            labels: true,
         }
     }
 }
@@ -279,6 +295,7 @@ impl Dock {
     pub fn clamped(mut self) -> Self {
         self.tint = self.tint.min(100);
         self.radius = self.radius.min(30);
+        self.magnify = self.magnify.clamp(100, 180);
         self.pinned.retain(|p| !p.trim().is_empty());
         self.pinned.truncate(MAX_PINNED);
         self
@@ -292,19 +309,19 @@ impl Dock {
 
 pub fn dock_styles() -> [(&'static str, Material, [u8; 3], u8); 13] {
     [
-        ("Lucent Obsidian", Material::Acrylic, [6, 7, 12], 62),
-        ("Liquid Glass", Material::Acrylic, [120, 130, 170], 22),
+        ("Lucent Obsidian", Material::Blur, [6, 7, 12], 62),
+        ("Liquid Glass", Material::Blur, [120, 130, 170], 22),
         ("iOS Glass", Material::Blur, [40, 42, 60], 38),
-        ("Midnight", Material::Acrylic, [14, 16, 36], 78),
+        ("Midnight", Material::Blur, [14, 16, 36], 78),
         ("Black", Material::Solid, [12, 12, 14], 100),
         ("White", Material::Solid, [244, 245, 250], 100),
         ("Clear", Material::Clear, [0, 0, 0], 0),
-        ("Graphite", Material::Acrylic, [40, 42, 48], 70),
+        ("Graphite", Material::Blur, [40, 42, 48], 70),
         ("Stone", Material::Solid, [58, 56, 52], 100),
         ("Sand", Material::Solid, [226, 214, 190], 100),
-        ("Ocean", Material::Acrylic, [20, 60, 90], 60),
-        ("Forest", Material::Acrylic, [18, 50, 36], 62),
-        ("Rose", Material::Acrylic, [90, 30, 56], 55),
+        ("Ocean", Material::Blur, [20, 60, 90], 60),
+        ("Forest", Material::Blur, [18, 50, 36], 62),
+        ("Rose", Material::Blur, [90, 30, 56], 55),
     ]
 }
 

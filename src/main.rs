@@ -4,6 +4,8 @@
 mod engine;
 #[cfg(any(windows, feature = "typecheck"))]
 mod volume;
+#[cfg(any(windows, feature = "typecheck"))]
+mod pins;
 mod settings;
 mod ui;
 

@@ -11,6 +11,14 @@ rights, no injection into Explorer, no system files touched.
 
 Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 
+## What changed in this version
+- **Follows your Windows taskbar:** the dock shows the apps pinned to the Windows taskbar, in the same order (read-only; Store-app pins have no shortcut file and are not listed). Turn it off on the Dock page to use only your own list.
+- **Magnify on hover:** the icon under the mouse and its neighbours grow smoothly, like the Mac dock (Dock page, Motion; 100% turns it off).
+- **Hop while an app starts:** a pinned app that is not running bounces until its window opens.
+- **Fixed-width cards:** CPU, RAM and the clock keep one width, so nothing jumps from 9% to 10%.
+- **Simpler app:** only Dock, Widgets, Windows theme, Profiles and General. The old taskbar tweaks (size, position, colors, behavior) are gone from the interface and are never applied.
+- **Drawing:** the dock is now a blur window with a transparent picture window on top (per-pixel alpha), which is what lets icons grow past the edge of the pill.
+
 ## Dock features
 - **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
 - **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.
@@ -66,3 +74,7 @@ Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also und
 8. Rest the mouse on an app with two windows open: a preview appears after about a third of a second. Move onto it, click a thumbnail (switches), click its x (closes), move away (it disappears).
 9. Click the clock card (calendar opens) and the ^ button (quick settings opens).
 10. Tray icon tooltip: note the memory figure. Exit and restore: everything is back.
+11. Pin two apps on the Windows taskbar in a known order: the dock shows them in that order. If the order is wrong, tell me; the order is read from a Windows registry value that I could not check without a real PC.
+12. Move the mouse along the dock: icons grow and shrink smoothly; a name tag appears above the icon.
+13. Click a pinned app that is not running: the icon hops until the app opens.
+14. Watch the CPU card while the load goes from 9% to 10%: the card must not change width.
