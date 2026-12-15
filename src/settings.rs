@@ -171,6 +171,27 @@ pub enum DockSize {
     Large,
 }
 
+/// Shape of the buttons and cards at the right end of the dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum ButtonShape {
+    /// Square tiles with small corners.
+    #[default]
+    Square,
+    Soft,
+    Round,
+}
+
+impl ButtonShape {
+    /// Corner radius for a tile of the given height (pixels).
+    pub fn radius(self, h: f32, s: f32) -> f32 {
+        match self {
+            Self::Square => 4.0 * s,
+            Self::Soft => 12.0 * s,
+            Self::Round => h / 2.0,
+        }
+    }
+}
+
 impl DockSize {
     pub fn icon(self) -> i32 {
         match self {
@@ -256,6 +277,11 @@ pub struct Dock {
     pub labels: bool,
     /// Optional .ico or program whose icon replaces the Start tile.
     pub start_icon: String,
+    /// A photo or GIF shown in the dock (png, jpg or gif).
+    pub picture: String,
+    /// Shape of the right-side buttons and cards.
+    #[serde(default)]
+    pub shape: ButtonShape,
 }
 
 impl Default for Dock {
@@ -278,6 +304,8 @@ impl Default for Dock {
             bounce: true,
             labels: true,
             start_icon: String::new(),
+            picture: String::new(),
+            shape: ButtonShape::Square,
         }
     }
 }

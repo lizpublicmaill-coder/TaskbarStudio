@@ -141,6 +141,9 @@ impl Studio {
         card(ui, "Start button", "Use your own picture: an .ico file, or any program or shortcut whose icon you like. Empty keeps the four squares.", |ui| {
             ui.add(egui::TextEdit::singleline(&mut d.start_icon).hint_text(r"C:\Pictures\start.ico").desired_width(380.0));
         });
+        card(ui, "Photo or GIF", "Shows a picture in the dock, after the Start button. PNG, JPG or GIF (GIFs move). Empty hides it.", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut d.picture).hint_text(r"C:\Pictures\me.gif").desired_width(380.0));
+        });
         card(ui, "Look", "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, (name, _, color, _)) in dock_styles().iter().enumerate() {
@@ -180,6 +183,7 @@ impl Studio {
         });
         card(ui, "Size and place", "", |ui| {
             row(ui, "Icon size", "", |ui| segmented(ui, &mut d.size, &[(DockSize::Small, "Small"), (DockSize::Medium, "Medium"), (DockSize::Large, "Large")]));
+            row(ui, "Right-side buttons", "Shape of the clock, stats and quick buttons", |ui| segmented(ui, &mut d.shape, &[(ButtonShape::Square, "Square"), (ButtonShape::Soft, "Rounded"), (ButtonShape::Round, "Round")]));
             row(ui, "Screen edge", "", |ui| segmented(ui, &mut d.edge, &[(Edge::Bottom, "Bottom"), (Edge::Top, "Top")]));
             row(ui, "Keep windows clear of the dock", "Maximised windows stop above it.", |ui| {
                 switch(ui, &mut d.reserve);
@@ -607,6 +611,7 @@ fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
     }
     // Right side: buttons, then fixed-width cards.
     let mut rx = pill.right() - 12.0;
+    let cr = d.shape.radius(h - 12.0, 1.0) as u8;
     let card = |rx: f32, w: f32| Rect::from_min_size(pos2(rx - w, pill.top() + 6.0), vec2(w, h - 12.0));
     let mut cards: Vec<(&str, &str, f32)> = Vec::new();
     if d.widgets.clock || d.widgets.date {
@@ -620,8 +625,8 @@ fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
     }
     for (value, label, cw) in cards {
         let r = card(rx, cw);
-        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.07));
-        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
+        painter.rect_filled(r, cr, ink.gamma_multiply(0.07));
+        painter.rect_stroke(r, cr, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
         if label.is_empty() {
             painter.text(r.center(), Align2::CENTER_CENTER, value, FontId::proportional(12.0), ink);
         } else {
@@ -632,8 +637,8 @@ fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
     }
     if d.widgets.tray {
         let r = card(rx, h - 12.0);
-        painter.rect_filled(r, 9.0, ink.gamma_multiply(0.07));
-        painter.rect_stroke(r, 9.0, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
+        painter.rect_filled(r, cr, ink.gamma_multiply(0.07));
+        painter.rect_stroke(r, cr, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
         let c = r.center() + vec2(0.0, 1.0);
         let st = Stroke::new(1.5, ink.gamma_multiply(0.9));
         painter.line_segment([c + vec2(-5.0, 2.5), c + vec2(0.0, -2.5)], st);
@@ -642,9 +647,11 @@ fn draw_dock_preview(painter: &egui::Painter, rect: Rect, d: &Dock) {
     }
     for on in [d.widgets.desktop, d.widgets.taskview] {
         if on {
-            let c = pos2(rx - 10.0, pill.center().y);
-            painter.rect_stroke(Rect::from_center_size(c, vec2(15.0, 10.0)), 2.5, Stroke::new(1.4, ink.gamma_multiply(0.85)), StrokeKind::Inside);
-            rx -= 28.0;
+            let r = card(rx, h - 12.0);
+            painter.rect_filled(r, cr, ink.gamma_multiply(0.07));
+            painter.rect_stroke(r, cr, Stroke::new(1.0, ink.gamma_multiply(0.14)), StrokeKind::Inside);
+            painter.rect_stroke(Rect::from_center_size(r.center(), vec2(15.0, 10.0)), 2.5, Stroke::new(1.4, ink.gamma_multiply(0.85)), StrokeKind::Inside);
+            rx -= h - 12.0 + 6.0;
         }
     }
     if !d.enabled {

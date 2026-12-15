@@ -5,12 +5,13 @@ edition = "2024"
 
 [features]
 # Dev only: type-check the Windows backend on a non-Windows host (`cargo check --features typecheck`).
-typecheck = ["dep:windows-sys"]
+typecheck = ["dep:windows-sys", "dep:image"]
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif"] }
 windows-sys = { version = "0.61", optional = true, features = [
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader",
   "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell",
@@ -21,6 +22,7 @@ windows-sys = { version = "0.61", optional = true, features = [
 
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader",
   "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell",

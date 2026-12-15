@@ -298,6 +298,18 @@ fn win_combo(key: u8) {
     }
 }
 
+/// Opens the Windows "hidden icons" flyout: Win+B focuses the tray, Enter opens it.
+fn hidden_icons() {
+    win_combo(b'B');
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        unsafe {
+            keybd_event(0x0D_u8, 0, 0, 0);
+            keybd_event(0x0D_u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+    });
+}
+
 fn text_w(scratch: &Canvas, font: HFONT, s: &str) -> i32 {
     unsafe {
         let old = SelectObject(scratch.dc, font);
@@ -343,6 +355,51 @@ struct Icon {
     px: Vec<u32>,
     /// A blurred black copy of the outline, drawn under the icon for depth.
     shadow: Vec<u32>,
+}
+
+/// Load a photo or GIF as small, square, rounded frames. Frames are capped so a long GIF
+/// cannot use much memory (96x96 pixels each, at most about 3 MB in all).
+fn load_picture(path: &str) -> Vec<(Icon, u32)> {
+    use image::{AnimationDecoder, imageops};
+    const SIZE: u32 = 96;
+    let path = path.trim().trim_matches('"');
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let finish = |img: image::RgbaImage, delay: u32| -> (Icon, u32) {
+        let side = img.width().min(img.height()).max(1);
+        let square = imageops::crop_imm(&img, (img.width() - side) / 2, (img.height() - side) / 2, side, side).to_image();
+        let small = imageops::resize(&square, SIZE, SIZE, imageops::FilterType::Triangle);
+        let radius = SIZE as f32 * 0.22;
+        let mut px = Vec::with_capacity((SIZE * SIZE) as usize);
+        for (x, y, p) in small.enumerate_pixels() {
+            // Rounded corners: fade out outside a circle of `radius` in each corner.
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (dx, dy) = ((radius - fx).max(fx - (SIZE as f32 - radius)).max(0.0), (radius - fy).max(fy - (SIZE as f32 - radius)).max(0.0));
+            let cover = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            let a = (p[3] as f32 * cover) as u32;
+            let (r, g, b) = (p[0] as u32 * a / 255, p[1] as u32 * a / 255, p[2] as u32 * a / 255);
+            px.push((a << 24) | (r << 16) | (g << 8) | b);
+        }
+        let shadow = make_shadow(&px, SIZE as i32, SIZE as i32);
+        (Icon { w: SIZE as i32, h: SIZE as i32, px, shadow }, delay)
+    };
+    let is_gif = path.to_lowercase().ends_with(".gif");
+    if is_gif {
+        let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+        let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for frame in decoder.into_frames().take(90).flatten() {
+            let (n, d) = frame.delay().numer_denom_ms();
+            let delay = (n / d.max(1)).clamp(40, 2000);
+            out.push(finish(frame.into_buffer(), delay));
+        }
+        return out;
+    }
+    match image::open(path) {
+        Ok(img) => vec![finish(img.to_rgba8(), 1000)],
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Blur the alpha of an icon into a soft black shadow image of the same size.
@@ -584,6 +641,14 @@ struct Engine {
     launch: HashMap<String, Instant>,
     tb_pins: Vec<crate::pins::Pin>,
     pins_at: Option<Instant>,
+    /// The dock's photo or GIF frames with their delays in milliseconds.
+    pic: Vec<(Icon, u32)>,
+    pic_i: usize,
+    pic_x: Option<i32>,
+    /// Start of the opening animation.
+    intro: Option<Instant>,
+    slide: i32,
+    fade: u8,
     scratch: Option<Canvas>,
     fonts: Option<(HFONT, HFONT, HFONT, u32)>,
     geom: Option<(i32, i32, i32, i32, i32)>,
@@ -644,6 +709,12 @@ impl Engine {
             launch: HashMap::new(),
             tb_pins: Vec::new(),
             pins_at: None,
+            pic: Vec::new(),
+            pic_i: 0,
+            pic_x: None,
+            intro: None,
+            slide: 0,
+            fade: 255,
             scratch: None,
             fonts: None,
             geom: None,
@@ -704,6 +775,8 @@ impl Engine {
         if dock != self.dock_cfg {
             let was = self.dock_cfg.enabled;
             self.dock_cfg = dock;
+            self.pic = load_picture(&self.dock_cfg.picture);
+            self.pic_i = 0;
             self.icons.remove("start:custom");
             if !self.dock_cfg.start_icon.trim().is_empty() {
                 let icon = icon_for(self.dock_cfg.start_icon.trim().trim_matches('"'), 0, None);
@@ -749,6 +822,18 @@ impl Engine {
             }
             self.refresh();
             self.fullscreen_check();
+        }
+        // Cheap self-heal: draw the picture again every few seconds and keep the blur behind it.
+        if self.shown && self.intro.is_none() && !self.dock.is_null() && self.ticks.is_multiple_of(8) {
+            if let Some(cv) = self.canvas.take() {
+                self.present_layered(&cv);
+                self.canvas = Some(cv);
+            }
+            if !self.glass.is_null() {
+                unsafe {
+                    SetWindowPos(self.glass, self.dock, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
         }
         if self.theme.active() && self.ticks.is_multiple_of(6) {
             self.theme_pass();
@@ -847,12 +932,15 @@ impl Engine {
         self.apply_look();
         self.shown = true;
         self.dirty = true;
+        self.intro = Some(Instant::now());
+        self.start_anim();
     }
 
     fn apply_look(&self) {
         if !self.glass.is_null() {
             let look = self.dock_cfg.look();
-            platform::set_accent(self.glass, look.material, look.abgr());
+            let material = if self.glass_wanted() { look.material } else { Material::Windows };
+            platform::set_accent(self.glass, material, look.abgr());
         }
     }
 
@@ -951,6 +1039,10 @@ impl Engine {
                     self.hide_preview();
                 }
                 self.shown = !cover;
+                if !cover {
+                    self.intro = Some(Instant::now());
+                    self.start_anim();
+                }
                 ShowWindow(self.dock, if cover { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 if !self.glass.is_null() {
                     ShowWindow(self.glass, if cover || !self.glass_wanted() { SW_HIDE } else { SW_SHOWNOACTIVATE });
@@ -1201,7 +1293,7 @@ impl Engine {
         let px = |v: f32| (v * s).round() as i32;
         let u = px(d.size.icon() as f32);
         let (pad, cell, gap) = (px(10.0), u + px(14.0), px(14.0));
-        let (card_pad, gap2, qw) = (px(14.0), px(8.0), px(34.0));
+        let (card_pad, gap2) = (px(14.0), px(8.0));
         // Cards keep one width whatever the digits are (9% -> 10%, 1:11 -> 12:34).
         let widths: Vec<i32> = self
             .blocks
@@ -1214,12 +1306,13 @@ impl Engine {
         let h = u + 2 * pad;
         let card_h = h - pad;
         let wd = &d.widgets;
+        let qw = card_h;
         let chevron_w = if wd.tray { card_h } else { 0 };
         let quick = wd.desktop as i32 + wd.taskview as i32;
         let n_right = quick + wd.tray as i32 + widths.len() as i32;
-        let right_w = if n_right == 0 { 0 } else { gap + quick * qw + chevron_w + widths.iter().sum::<i32>() + gap2 * (wd.tray as i32 + widths.len() as i32 - 1).max(0) };
+        let right_w = if n_right == 0 { 0 } else { gap + quick * (qw + gap2) + chevron_w + widths.iter().sum::<i32>() + gap2 * (wd.tray as i32 + widths.len() as i32 - 1).max(0) };
         let mw = px(28.0);
-        let cells_w = cell * (1 + wd.taskmgr as i32 + self.items.len() as i32);
+        let cells_w = cell * (1 + wd.taskmgr as i32 + (!self.pic.is_empty()) as i32 + self.items.len() as i32);
         let shelf_w = if wd.shelf { cell } else { 0 };
         let music_w = if wd.music { 3 * mw } else { 0 };
         let w = pad + cells_w + shelf_w + music_w + right_w + pad;
@@ -1314,6 +1407,16 @@ impl Engine {
             self.hits.push(([cx, pt, cx + cell, pt + h], Hit::TaskMgr));
             cx += cell;
         }
+        self.pic_x = None;
+        if !self.pic.is_empty() {
+            self.pic_x = Some(cx);
+            cx += cell;
+            if self.pic.len() > 1 {
+                unsafe {
+                    SetTimer(self.dock, 5, self.pic[self.pic_i % self.pic.len()].1, None);
+                }
+            }
+        }
         // Apps are drawn per frame (they grow under the mouse); only their slots are laid out here.
         for i in 0..self.items.len() {
             self.cells.push(cx + cell / 2);
@@ -1362,15 +1465,15 @@ impl Engine {
         if n_right > 0 {
             cv.rrect(cx + gap / 2, pt + pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
             cx += gap;
-            let card_r = px(12.0) as f32;
+            let card_r = d.shape.radius(card_h as f32, s);
             let (gy, st) = ((pt + h / 2) as f32, 1.4 * s);
             for (on, hit) in [(wd.desktop, Hit::Desktop), (wd.taskview, Hit::TaskView)] {
                 if !on {
                     continue;
                 }
-                if self.hover == Some(hit) {
-                    hover_bg(&mut cv, cx, qw);
-                }
+                let hot = self.hover == Some(hit);
+                cv.rrect(cx, pt + pad / 2, qw, card_h, card_r, ink, if hot { 34 } else { 14 });
+                cv.ring(cx, pt + pad / 2, qw, card_h, card_r, s.max(1.0), ink, 34);
                 let gx = cx as f32 + qw as f32 / 2.0;
                 if hit == Hit::Desktop {
                     // A screen with a stand.
@@ -1382,7 +1485,7 @@ impl Engine {
                     cv.ring((gx - 3.0 * s) as i32, (gy - 2.0 * s) as i32, (11.0 * s) as i32, (8.0 * s) as i32, 2.0 * s, st, ink, 235);
                 }
                 self.hits.push(([cx, pt, cx + qw, pt + h], hit));
-                cx += qw;
+                cx += qw + gap2;
             }
             if wd.tray {
                 let hot = self.hover == Some(Hit::Chevron);
@@ -1434,9 +1537,28 @@ impl Engine {
         let px = |v: f32| (v * m.s).round() as i32;
         let floor = m.pt + m.pad + m.u; // bottom of an icon at normal size
         let mut label: Option<(String, i32, i32)> = None;
+        // Opening animation: the dock slides in and fades up while the icons pop in one by one.
+        let elapsed = self.intro.map_or(9.0, |t| t.elapsed().as_secs_f32());
+        let ease_out = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+        let back = |t: f32| {
+            let t = t.clamp(0.0, 1.0) - 1.0;
+            1.0 + 2.70158 * t.powi(3) + 1.70158 * t.powi(2)
+        };
+        let slide_t = ease_out(elapsed / 0.5);
+        let travel = m.rise + m.pt.max(px(80.0)) / 2 + px(70.0);
+        self.slide = (((1.0 - slide_t) * travel as f32) as i32) * if m.top { -1 } else { 1 };
+        self.fade = (slide_t * 255.0) as u8;
+        if let Some(pic_x) = self.pic_x {
+            if let Some((icon, _)) = self.pic.get(self.pic_i % self.pic.len().max(1)) {
+                let pop = back((elapsed - 0.1) / 0.4);
+                let size = (m.u as f32 * pop).round() as i32;
+                draw_icon(&mut cv, icon, pic_x + m.cell / 2 - size / 2, m.pt + m.pad + (m.u - size) / 2, size, 255);
+            }
+        }
         for (i, it) in self.items.iter().enumerate() {
             let Some(&cxm) = self.cells.get(i) else { break };
-            let sc = self.scales.get(i).copied().unwrap_or(1.0);
+            let pop = back((elapsed - 0.15 - i as f32 * 0.05) / 0.4);
+            let sc = self.scales.get(i).copied().unwrap_or(1.0) * pop;
             let size = (m.u as f32 * sc).round() as i32;
             let hop = match self.launch.get(&it.key) {
                 Some(t) if d.bounce => {
@@ -1514,13 +1636,51 @@ impl Engine {
                 *cur = target;
             }
         }
+        let intro = self.intro.is_some_and(|t| t.elapsed() < Duration::from_millis(1000));
+        if !intro && self.intro.take().is_some() {
+            // Opening animation finished: settle the blur window exactly in place.
+            self.slide = 0;
+            if let Some((x, y, ..)) = self.geom {
+                if !self.glass.is_null() {
+                    unsafe {
+                        SetWindowPos(self.glass, self.dock, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            moving = true;
+        }
         let before = self.launch.len();
         self.launch.retain(|_, t| t.elapsed() < Duration::from_secs(12));
         let hopping = !self.launch.is_empty() && self.dock_cfg.bounce;
-        if moving || hopping || self.launch.len() != before {
+        if moving || hopping || intro || self.launch.len() != before {
+            self.frame();
+            // The blur window follows the sliding picture.
+            if intro && !self.glass.is_null() {
+                if let Some((x, y, ..)) = self.geom {
+                    unsafe {
+                        SetWindowPos(self.glass, self.dock, x, y + self.slide, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+        moving || hopping || intro
+    }
+
+    /// Next frame of the dock's GIF.
+    fn pic_step(&mut self) {
+        if self.pic.len() < 2 || self.dock.is_null() {
+            unsafe {
+                KillTimer(self.dock, 5);
+            }
+            return;
+        }
+        self.pic_i = (self.pic_i + 1) % self.pic.len();
+        unsafe {
+            SetTimer(self.dock, 5, self.pic[self.pic_i].1, None);
+        }
+        if self.shown && self.intro.is_none() {
             self.frame();
         }
-        moving || hopping
     }
 
     fn start_anim(&self) {
@@ -1545,10 +1705,10 @@ impl Engine {
             return;
         }
         unsafe {
-            let mut dst = POINT { x: self.lay.0, y: self.lay.1 };
+            let mut dst = POINT { x: self.lay.0, y: self.lay.1 + self.slide };
             let mut size = SIZE { cx: cv.w, cy: cv.h };
             let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.fade, AlphaFormat: AC_SRC_ALPHA as u8 };
             UpdateLayeredWindow(self.dock, null_mut(), &mut dst, &mut size, cv.dc, &src, 0, &blend, ULW_ALPHA);
         }
     }
@@ -2321,6 +2481,8 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if with(|e| e.anim_step()) != Some(true) {
                         KillTimer(hwnd, 4);
                     }
+                } else if wp == 5 {
+                    with(|e| e.pic_step());
                 } else {
                     with(|e| e.pv_timer(wp));
                 }
@@ -2388,7 +2550,7 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         e.activate(i);
                     }
                     // Windows' own shortcuts: quick settings (Win+A) and calendar (Win+N).
-                    Some(Hit::Chevron) => win_combo(b'A'),
+                    Some(Hit::Chevron) => hidden_icons(),
                     Some(Hit::Desktop) => win_combo(b'D'),
                     Some(Hit::TaskMgr) => platform::open("taskmgr.exe"),
                     Some(Hit::TaskView) => win_combo(0x09),
@@ -2410,6 +2572,15 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 with(|e| e.hide_preview());
                 dock_menu(hwnd, target);
                 return 0;
+            }
+            // A theme or colour change can blank layered windows; redraw everything.
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_SYSCOLORCHANGE => {
+                with(|e| {
+                    e.apply_look();
+                    e.geom = None;
+                    e.dirty = true;
+                });
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 with(|e| {

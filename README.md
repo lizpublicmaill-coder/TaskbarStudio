@@ -24,6 +24,10 @@ Put the exe somewhere permanent before enabling "Apply my look when I sign in".
 - Drag a program (.exe) or shortcut (.lnk) onto the dock's apps to pin it; drop other files on the folder (shelf).
 - **Ctrl+Alt+Shift+R** gives the Windows taskbar back and stops the helper at any time.
 
+- **Photo or GIF in the dock:** set a PNG, JPG or GIF on the Dock page; it shows as a rounded picture after the Start button (GIFs play, at most 90 small frames in memory).
+- **Opening animation:** when the dock starts or comes back (after a full-screen app) it slides in and fades up while the icons pop in one by one.
+- The dock redraws itself when Windows changes theme or colors, and refreshes every few seconds, to avoid a leftover black block.
+
 ## Dock features
 - **Music buttons:** previous, play/pause, next (the same media keys a keyboard sends; works with any player).
 - **Per-app volume:** scroll the mouse wheel over a running app's icon to change only that app's volume.
@@ -83,3 +87,6 @@ Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also und
 12. Move the mouse along the dock: icons grow and shrink smoothly; a name tag appears above the icon.
 13. Click a pinned app that is not running: the icon hops until the app opens.
 14. Watch the CPU card while the load goes from 9% to 10%: the card must not change width.
+
+## Right-side button shape
+Dock page → "Right-side buttons": Square (small corners, default), Rounded, or Round. It applies to the clock/stat cards, the `^` button and the desktop / task-view buttons, which are now tiles like the cards.
