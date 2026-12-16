@@ -90,3 +90,7 @@ Data lives in `%APPDATA%\TaskbarStudio`. Tray icon > "Exit and restore" also und
 
 ## Right-side button shape
 Dock page → "Right-side buttons": Square (small corners, default), Rounded, or Round. It applies to the clock/stat cards, the `^` button and the desktop / task-view buttons, which are now tiles like the cards.
+
+## Clock popup and now playing
+- Click the clock card: our own popup with a live clock, the date, a month calendar (arrows, "Today") and four shortcuts: Wi-Fi, Sound and Battery open those Windows Settings pages; "Quick" opens Windows quick settings. Click anywhere else to close it.
+- Music slot next to the media buttons shows what is playing. It reads window titles of Spotify, Apple Music/iTunes, VLC, MusicBee, foobar2000, TIDAL, Deezer, Media Player, and browser tabs on YouTube, YouTube Music, SoundCloud, Spotify Web and Deezer. Browsers only expose the title of the tab you are on, and a paused Spotify shows "Nothing playing".

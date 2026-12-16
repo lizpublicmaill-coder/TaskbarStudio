@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, keybd_event};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LWIN, VK_LBUTTON, GetAsyncKeyState, keybd_event};
 use windows_sys::Win32::UI::Shell::*;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -617,6 +617,130 @@ struct PvWin {
     cell: [i32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PAct {
+    Prev,
+    Next,
+    Today,
+    Link(u8),
+}
+
+/// The clock / calendar popup.
+struct Panel {
+    /// Months away from the current one.
+    off: i32,
+    rects: Vec<([i32; 4], PAct)>,
+    hover: Option<usize>,
+    /// Last second drawn, so the clock ticks.
+    sec: u16,
+}
+
+const PANEL_W: f32 = 312.0;
+const PANEL_H: f32 = 400.0;
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+fn days_in(y: i32, m: i32) -> i32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+/// 0 = Sunday.
+fn weekday(y: i32, m: i32, d: i32) -> i32 {
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    (y + y / 4 - y / 100 + y / 400 + t[(m - 1) as usize] + d) % 7
+}
+
+fn ctext(cv: &mut Canvas, sc: &mut Canvas, font: HFONT, s: &str, cx: i32, y: i32, ink: [u8; 3], a: u32) {
+    let w = text_w(sc, font, s);
+    draw_text(cv, sc, font, s, cx - w / 2, y, ink, a);
+}
+
+/// What is playing, read from the window titles of music apps and of browsers on a music site.
+/// (Windows' own media-session API needs WinRT; titles keep this small and dependency free.)
+fn now_playing(items: &[Item]) -> Option<(String, String)> {
+    fn title_of(h: HWND) -> String {
+        let mut buf = [0u16; 300];
+        let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    }
+    let base = |it: &Item| it.exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    // Desktop players.
+    for it in items {
+        let exe = base(it);
+        let (name, suffixes): (&str, &[&str]) = match exe.as_str() {
+            "spotify.exe" => ("Spotify", &[]),
+            "applemusic.exe" | "itunes.exe" => ("Apple Music", &[]),
+            "vlc.exe" => ("VLC", &[" - VLC media player"]),
+            "musicbee.exe" => ("MusicBee", &[" - MusicBee"]),
+            "foobar2000.exe" => ("foobar2000", &[" [foobar2000]"]),
+            "tidal.exe" => ("TIDAL", &[]),
+            "deezer.exe" => ("Deezer", &[]),
+            "music.ui.exe" => ("Media Player", &[]),
+            "wmplayer.exe" => ("Media Player", &[" - Windows Media Player"]),
+            _ => continue,
+        };
+        for &h in &it.hwnds {
+            let mut t = title_of(h);
+            for suf in suffixes {
+                if let Some(x) = t.strip_suffix(suf) {
+                    t = x.to_string();
+                }
+            }
+            let t = t.trim().to_string();
+            let generic = ["spotify", "spotify free", "spotify premium", "apple music", "itunes", "tidal", "deezer", "vlc media player", "windows media player", "media player", "music", "musicbee"];
+            if t.is_empty() || generic.contains(&t.to_lowercase().as_str()) {
+                continue;
+            }
+            return Some((t, name.to_string()));
+        }
+    }
+    // Browsers: the title of a tab on a music site.
+    const SITES: [(&str, &str); 6] = [(" - YouTube Music", "YouTube Music"), (" - YouTube", "YouTube"), (" | SoundCloud", "SoundCloud"), (" - SoundCloud", "SoundCloud"), (" | Spotify", "Spotify"), (" | Deezer", "Deezer")];
+    for it in items {
+        if !["chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "vivaldi.exe", "opera_gx.exe", "zen.exe"].contains(&base(it).as_str()) {
+            continue;
+        }
+        for &h in &it.hwnds {
+            let mut t = title_of(h);
+            // Drop the browser name (and profile) from the end.
+            for _ in 0..3 {
+                let cut = [" - ", " \u{2014} ", " \u{2013} "].iter().filter_map(|sep| t.rfind(sep).map(|i| (i, sep.len()))).max();
+                if let Some((i, _)) = cut {
+                    let tail = &t[i..];
+                    if ["Chrome", "Edge", "Firefox", "Brave", "Opera", "Vivaldi", "Personal", "Work", "Zen"].iter().any(|b| tail.contains(b)) {
+                        t.truncate(i);
+                        continue;
+                    }
+                }
+                break;
+            }
+            // Notification count in front: "(3) Song".
+            if t.starts_with('(') {
+                if let Some(i) = t.find(") ") {
+                    if t[1..i].chars().all(|c| c.is_ascii_digit()) {
+                        t = t[i + 2..].to_string();
+                    }
+                }
+            }
+            for (suf, name) in SITES {
+                if let Some(x) = t.strip_suffix(suf) {
+                    let x = x.trim();
+                    if !x.is_empty() {
+                        return Some((x.to_string(), name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 struct Engine {
     msg: HWND,
     stop: HANDLE,
@@ -632,6 +756,8 @@ struct Engine {
     canvas: Option<Canvas>,
     base: Option<Canvas>,
     glass: HWND,
+    /// Inset of the blur window from the pill, so its square corners stay inside the rounded shape.
+    glass_k: i32,
     m: Metrics,
     /// Screen position of the overlay window.
     lay: (i32, i32),
@@ -678,6 +804,8 @@ struct Engine {
     pv_key: String,
     pv_hover: Option<(usize, bool)>,
     pv_miss: u8,
+    panel: Option<Panel>,
+    np: Option<(String, String)>,
     pv_tracking: bool,
     pv_s: f32,
     // window theming
@@ -701,6 +829,7 @@ impl Engine {
             canvas: None,
             base: None,
             glass: null_mut(),
+            glass_k: 0,
             m: Metrics::default(),
             lay: (0, 0),
             cells: Vec::new(),
@@ -743,6 +872,8 @@ impl Engine {
             pv_key: String::new(),
             pv_hover: None,
             pv_miss: 0,
+            panel: None,
+            np: None,
             pv_tracking: false,
             pv_s: 1.0,
             themed: HashMap::new(),
@@ -1068,6 +1199,11 @@ impl Engine {
             }
         }
         self.blocks = self.widget_blocks();
+        let np = if self.dock_cfg.widgets.music { now_playing(&self.items) } else { None };
+        if np != self.np {
+            self.np = np;
+            self.dirty = true;
+        }
 
         if self.note.as_ref().is_some_and(|n| n.2.elapsed() > Duration::from_millis(1500)) {
             self.note = None;
@@ -1285,7 +1421,7 @@ impl Engine {
         let (mon, dpi) = primary_monitor();
         let s = dpi as f32 / 96.0;
         let d = self.dock_cfg.clone();
-        let (big, small, _) = self.ensure_fonts(s, dpi);
+        let (big, small, mid) = self.ensure_fonts(s, dpi);
         if self.scratch.is_none() {
             self.scratch = Canvas::new(640, 96);
         }
@@ -1314,7 +1450,8 @@ impl Engine {
         let mw = px(28.0);
         let cells_w = cell * (1 + wd.taskmgr as i32 + (!self.pic.is_empty()) as i32 + self.items.len() as i32);
         let shelf_w = if wd.shelf { cell } else { 0 };
-        let music_w = if wd.music { 3 * mw } else { 0 };
+        let mt = px(176.0);
+        let music_w = if wd.music { 3 * mw + mt } else { 0 };
         let w = pad + cells_w + shelf_w + music_w + right_w + pad;
         // Room above the pill for magnified icons, name tags and the launch hop.
         let max = d.magnify as f32 / 100.0;
@@ -1345,8 +1482,12 @@ impl Engine {
                 SetWindowPos(self.dock, HWND_TOPMOST, self.lay.0, self.lay.1, cw, ch, SWP_NOACTIVATE | show);
                 if !self.glass.is_null() {
                     let glass_show = if self.glass_wanted() && self.shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-                    SetWindowPos(self.glass, self.dock, x, y, w, h, SWP_NOACTIVATE | glass_show);
-                    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+                    let k = (radius as f32 * 0.29).round() as i32;
+                    self.glass_k = k;
+                    let (gw, gh, gr) = (w - 2 * k, h - 2 * k, (radius - k).max(0));
+                    SetWindowPos(self.glass, self.dock, x + k, y + k, gw, gh, SWP_NOACTIVATE | glass_show);
+                    dwm_set(self.glass, DWMWA_WINDOW_CORNER_PREFERENCE, 2);
+                    let region = CreateRoundRectRgn(0, 0, gw + 1, gh + 1, gr * 2, gr * 2);
                     if SetWindowRgn(self.glass, region, 1) == 0 {
                         DeleteObject(region);
                     }
@@ -1461,6 +1602,19 @@ impl Engine {
                 self.hits.push(([cx, pt, cx + mw, pt + h], Hit::Media(k)));
                 cx += mw;
             }
+            // What is playing, in a fixed-width slot so the dock never jumps around.
+            let (title, src, a) = match &self.np {
+                Some((t, sname)) => (t.clone(), sname.clone(), 235),
+                None => ("Nothing playing".to_string(), String::new(), 110),
+            };
+            let (th, lh) = (px(16.0), if src.is_empty() { 0 } else { px(13.0) });
+            let top = pt + (h - th - lh) / 2;
+            let title = fit_text(&scratch, mid, &title, mt - px(8.0));
+            draw_text(&mut cv, &mut scratch, mid, &title, cx + px(4.0), top, ink, a);
+            if lh > 0 {
+                draw_text(&mut cv, &mut scratch, small, &src, cx + px(4.0), top + th, ink, 140);
+            }
+            cx += mt;
         }
         if n_right > 0 {
             cv.rrect(cx + gap / 2, pt + pad + px(4.0), 1.max(px(1.0)), u - px(8.0), 0.0, ink, 50);
@@ -1643,7 +1797,7 @@ impl Engine {
             if let Some((x, y, ..)) = self.geom {
                 if !self.glass.is_null() {
                     unsafe {
-                        SetWindowPos(self.glass, self.dock, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        SetWindowPos(self.glass, self.dock, x + self.glass_k, y + self.glass_k, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                     }
                 }
             }
@@ -1658,7 +1812,7 @@ impl Engine {
             if intro && !self.glass.is_null() {
                 if let Some((x, y, ..)) = self.geom {
                     unsafe {
-                        SetWindowPos(self.glass, self.dock, x, y + self.slide, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        SetWindowPos(self.glass, self.dock, x + self.glass_k, y + self.glass_k + self.slide, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                     }
                 }
             }
@@ -1738,6 +1892,7 @@ impl Engine {
                     }
                 }
             }
+            _ if self.panel.is_some() => {}
             _ => self.hide_preview(),
         }
     }
@@ -1772,6 +1927,24 @@ impl Engine {
                 r
             };
             let (a, b) = (rect(self.dock), rect(self.pv));
+            if self.panel.is_some() {
+                // The calendar stays until you click somewhere else.
+                let out = |r: &RECT| !(p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom);
+                if GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0 && out(&a) && out(&b) {
+                    self.hide_preview();
+                    return;
+                }
+                let sec = {
+                    let mut t: SYSTEMTIME = zeroed();
+                    GetLocalTime(&mut t);
+                    t.wSecond
+                };
+                if self.panel.as_ref().is_some_and(|pn| pn.sec != sec) {
+                    self.paint_panel();
+                    self.present_pv();
+                }
+                return;
+            }
             let inside = |r: &RECT| r.left < r.right && r.top < r.bottom && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
             // The strip between the two windows, so the mouse can travel from one to the other.
             let (top, bottom) = if b.bottom <= a.top {
@@ -1819,6 +1992,7 @@ impl Engine {
             self.pv = null_mut();
         }
         self.pv_canvas = None;
+        self.panel = None;
         self.pv_wins.clear();
         self.pv_key.clear();
         self.pv_hover = None;
@@ -1827,6 +2001,7 @@ impl Engine {
     }
 
     fn show_preview(&mut self, i: usize) {
+        self.panel = None;
         self.free_thumbs();
         let Some(it) = self.items.get(i).cloned() else { return };
         let Some((dx, dy, dw, dh, _)) = self.geom else { return };
@@ -2011,6 +2186,212 @@ impl Engine {
             }
         }
         self.hide_preview();
+    }
+
+    fn show_panel(&mut self) {
+        if self.panel.is_some() {
+            self.hide_preview();
+            return;
+        }
+        self.hide_preview();
+        let Some((_, dy, _, dh, _)) = self.geom else { return };
+        if self.dock.is_null() {
+            return;
+        }
+        let (mon, dpi) = primary_monitor();
+        let s = dpi as f32 / 96.0;
+        let px = |v: f32| (v * s).round() as i32;
+        let (w, h) = (px(PANEL_W), px(PANEL_H));
+        let anchor = self.hits.iter().find(|(_, hit)| *hit == Hit::Clock).map(|(r, _)| self.lay.0 + (r[0] + r[2]) / 2).unwrap_or((mon.left + mon.right) / 2);
+        let margin = px(8.0);
+        let x = (anchor - w / 2).min(mon.right - margin - w).max(mon.left + margin);
+        let y = if self.dock_cfg.edge == Edge::Top { dy + dh + margin } else { dy - margin - h };
+        let radius = px(18.0);
+        unsafe {
+            if self.pv.is_null() {
+                self.pv = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    wide("TaskbarStudioPreview").as_ptr(),
+                    wide("Taskbar Studio panel").as_ptr(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if self.pv.is_null() {
+                    return;
+                }
+            }
+            SetWindowPos(self.pv, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+            if SetWindowRgn(self.pv, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+        self.pv_canvas = Canvas::new(w, h);
+        self.pv_s = s;
+        self.panel = Some(Panel { off: 0, rects: Vec::new(), hover: None, sec: 99 });
+        self.paint_panel();
+        unsafe {
+            ShowWindow(self.pv, SW_SHOWNOACTIVATE);
+            SetTimer(self.dock, 3, 150, None);
+        }
+        self.present_pv();
+    }
+
+    fn paint_panel(&mut self) {
+        let Some(mut pn) = self.panel.take() else { return };
+        let (_, dpi) = primary_monitor();
+        let s = self.pv_s;
+        let px = |v: f32| (v * s).round() as i32;
+        let (_, small, mid) = self.ensure_fonts(dpi as f32 / 96.0, dpi);
+        let big = self.ensure_fonts(dpi as f32 / 96.0, dpi).0;
+        let (Some(mut scratch), Some(mut cv)) = (self.scratch.take(), self.pv_canvas.take()) else {
+            self.panel = Some(pn);
+            return;
+        };
+        let d = &self.dock_cfg;
+        let light = d.light_text();
+        let ink: [u8; 3] = if light { [255, 255, 255] } else { [22, 24, 34] };
+        cv.clear();
+        let (w, h) = (cv.w, cv.h);
+        let radius = px(18.0) as f32;
+        let bg = match d.material {
+            Material::Solid => d.color,
+            _ => {
+                let (base, k): ([u32; 3], u32) = if light { ([14, 15, 22], 74) } else { ([246, 247, 251], 70) };
+                let c = d.color.map(u32::from);
+                [0, 1, 2].map(|i| ((c[i] * (100 - k) + base[i] * k) / 100) as u8)
+            }
+        };
+        cv.rrect(0, 0, w, h, radius, bg, 255);
+        cv.ring(0, 0, w, h, radius, s.max(1.0), ink, if light { 46 } else { 38 });
+        let t = unsafe {
+            let mut t: SYSTEMTIME = zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        pn.sec = t.wSecond;
+        pn.rects.clear();
+        let pad = px(18.0);
+        let mut y = pad;
+        // Time and date.
+        let (hh, suffix) = if d.widgets.clock24 { (t.wHour, "") } else { (if t.wHour % 12 == 0 { 12 } else { t.wHour % 12 }, if t.wHour < 12 { " AM" } else { " PM" }) };
+        let time = format!("{:02}:{:02}:{:02}{suffix}", hh, t.wMinute, t.wSecond);
+        draw_text(&mut cv, &mut scratch, big, &time, pad, y, ink, 255);
+        let (ty, tm, td) = (t.wYear as i32, t.wMonth as i32, t.wDay as i32);
+        let day_name = WEEKDAYS[weekday(ty, tm, td) as usize];
+        let date = format!("{day_name}, {td} {} {ty}", MONTHS[tm as usize - 1]);
+        y += px(28.0);
+        draw_text(&mut cv, &mut scratch, mid, &date, pad, y, ink, 160);
+        y += px(34.0);
+        // Month header with arrows.
+        let total = ty * 12 + (tm - 1) + pn.off;
+        let (yy, mm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+        draw_text(&mut cv, &mut scratch, mid, &format!("{} {yy}", MONTHS[mm as usize - 1]), pad, y + px(5.0), ink, 255);
+        let bs = px(28.0);
+        let accent = d.accent;
+        let mut bx = w - pad - bs;
+        let mut btns: Vec<(&str, PAct)> = vec![("next", PAct::Next), ("prev", PAct::Prev)];
+        if pn.off != 0 {
+            btns.push(("today", PAct::Today));
+        }
+        for (name, act) in btns {
+            if name == "today" {
+                let lw = text_w(&scratch, small, "Today") + px(16.0);
+                bx -= lw - bs;
+                let r = [bx, y, lw, bs];
+                let hot = pn.hover == Some(pn.rects.len());
+                cv.rrect(r[0], r[1], r[2], r[3], px(8.0) as f32, accent, if hot { 70 } else { 40 });
+                ctext(&mut cv, &mut scratch, small, "Today", r[0] + lw / 2, y + (bs - px(13.0)) / 2, ink, 255);
+                pn.rects.push((r, act));
+            } else {
+                let r = [bx, y, bs, bs];
+                let hot = pn.hover == Some(pn.rects.len());
+                cv.rrect(r[0], r[1], r[2], r[3], px(8.0) as f32, ink, if hot { 34 } else { 14 });
+                let (cx, cy, a) = (bx as f32 + bs as f32 / 2.0, y as f32 + bs as f32 / 2.0, 4.0 * s);
+                let dir = if name == "next" { 1.0 } else { -1.0 };
+                seg(&mut cv, (cx - dir * a / 2.0, cy - a), (cx + dir * a / 2.0, cy), 1.6 * s, ink, 230);
+                seg(&mut cv, (cx + dir * a / 2.0, cy), (cx - dir * a / 2.0, cy + a), 1.6 * s, ink, 230);
+                pn.rects.push((r, act));
+            }
+            bx -= bs + px(4.0);
+        }
+        y += bs + px(10.0);
+        // Weekday letters and the days.
+        let cw = (w - 2 * pad) / 7;
+        for (i, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+            ctext(&mut cv, &mut scratch, small, l, pad + i as i32 * cw + cw / 2, y, ink, 120);
+        }
+        y += px(22.0);
+        let first = weekday(yy, mm, 1);
+        let row_h = px(32.0);
+        for day in 1..=days_in(yy, mm) {
+            let slot = first + day - 1;
+            let (col, row) = (slot % 7, slot / 7);
+            let (cx, cy) = (pad + col * cw + cw / 2, y + row * row_h + row_h / 2);
+            let today = pn.off == 0 && day == td;
+            if today {
+                let r = px(14.0);
+                cv.rrect(cx - r, cy - r, 2 * r, 2 * r, r as f32, accent, 255);
+            }
+            let txt = day.to_string();
+            let col = if today { [255, 255, 255] } else { ink };
+            ctext(&mut cv, &mut scratch, mid, &txt, cx, cy - px(8.0), col, if today { 255 } else { 220 });
+        }
+        y += 6 * row_h + px(10.0);
+        cv.rrect(pad, y, w - 2 * pad, 1.max(px(1.0)), 0.0, ink, 40);
+        y += px(12.0);
+        // Quick links: the Windows pages behind Wi-Fi, sound and battery, and quick settings.
+        let n = 4;
+        let gap = px(8.0);
+        let bw = (w - 2 * pad - (n - 1) * gap) / n;
+        for (k, label) in ["Wi-Fi", "Sound", "Battery", "Quick"].iter().enumerate() {
+            let r = [pad + k as i32 * (bw + gap), y, bw, px(38.0)];
+            let hot = pn.hover == Some(pn.rects.len());
+            cv.rrect(r[0], r[1], r[2], r[3], px(10.0) as f32, ink, if hot { 34 } else { 14 });
+            cv.ring(r[0], r[1], r[2], r[3], px(10.0) as f32, s.max(1.0), ink, 30);
+            ctext(&mut cv, &mut scratch, mid, label, r[0] + bw / 2, r[1] + (r[3] - px(16.0)) / 2, ink, 235);
+            pn.rects.push((r, PAct::Link(k as u8)));
+        }
+        self.panel = Some(pn);
+        self.pv_canvas = Some(cv);
+        self.scratch = Some(scratch);
+    }
+
+    fn panel_hit(&self, x: i32, y: i32) -> Option<usize> {
+        self.panel.as_ref()?.rects.iter().position(|(r, _)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+    }
+
+    fn panel_click(&mut self, i: usize) {
+        let Some(act) = self.panel.as_ref().and_then(|p| p.rects.get(i)).map(|r| r.1) else { return };
+        match act {
+            PAct::Prev | PAct::Next | PAct::Today => {
+                if let Some(pn) = self.panel.as_mut() {
+                    pn.off = match act {
+                        PAct::Prev => pn.off - 1,
+                        PAct::Next => pn.off + 1,
+                        _ => 0,
+                    };
+                }
+                self.paint_panel();
+                self.present_pv();
+            }
+            PAct::Link(k) => {
+                self.hide_preview();
+                match k {
+                    0 => platform::open("ms-settings:network-wifi"),
+                    1 => platform::open("ms-settings:sound"),
+                    2 => platform::open("ms-settings:batterysaver"),
+                    _ => win_combo(b'A'),
+                }
+            }
+        }
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
@@ -2533,6 +2914,11 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     shelf_menu(hwnd, false);
                     return 0;
                 }
+                with(|e| {
+                    if e.panel.is_some() && e.hit_at(x, y) != Some(Hit::Clock) {
+                        e.hide_preview();
+                    }
+                });
                 with(|e| match e.hit_at(x, y) {
                     Some(Hit::Media(k)) => {
                         // Previous, play/pause, next: the same keys a keyboard sends.
@@ -2549,12 +2935,12 @@ unsafe extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         e.hide_preview();
                         e.activate(i);
                     }
-                    // Windows' own shortcuts: quick settings (Win+A) and calendar (Win+N).
+                    // Windows' own shortcuts for the hidden icons and the desktop; the clock opens our own calendar.
                     Some(Hit::Chevron) => hidden_icons(),
                     Some(Hit::Desktop) => win_combo(b'D'),
                     Some(Hit::TaskMgr) => platform::open("taskmgr.exe"),
                     Some(Hit::TaskView) => win_combo(0x09),
-                    Some(Hit::Clock) => win_combo(b'N'),
+                    Some(Hit::Clock) => e.show_panel(),
                     None => {}
                 });
                 return 0;
@@ -2647,6 +3033,17 @@ unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         TrackMouseEvent(&mut t);
                         e.pv_tracking = true;
                     }
+                    if e.panel.is_some() {
+                        let hit = e.panel_hit(x, y);
+                        if let Some(pn) = e.panel.as_mut() {
+                            if pn.hover != hit {
+                                pn.hover = hit;
+                                e.paint_panel();
+                                e.present_pv();
+                            }
+                        }
+                        return;
+                    }
                     let hit = e.pv_hit(x, y);
                     if hit != e.pv_hover {
                         e.pv_hover = hit;
@@ -2659,6 +3056,13 @@ unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSELEAVE => {
                 with(|e| {
                     e.pv_tracking = false;
+                    if let Some(pn) = e.panel.as_mut() {
+                        if pn.hover.take().is_some() {
+                            e.paint_panel();
+                            e.present_pv();
+                        }
+                        return;
+                    }
                     if e.pv_hover.take().is_some() {
                         e.paint_preview();
                         e.present_pv();
@@ -2668,6 +3072,12 @@ unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 with(|e| {
+                    if e.panel.is_some() {
+                        if let Some(i) = e.panel_hit(x, y) {
+                            e.panel_click(i);
+                        }
+                        return;
+                    }
                     if let Some((k, close)) = e.pv_hit(x, y) {
                         e.pv_click(k, close);
                     }
@@ -2907,5 +3317,17 @@ pub fn run() {
         DestroyWindow(msg);
         CloseHandle(stop);
         CloseHandle(mutex);
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+    #[test]
+    fn weekdays_and_months() {
+        assert_eq!(weekday(2026, 12, 16), 3); // Wednesday
+        assert_eq!(weekday(2000, 1, 1), 6); // Saturday
+        assert_eq!(days_in(2024, 2), 29);
+        assert_eq!(days_in(2100, 2), 28);
     }
 }

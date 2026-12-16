@@ -474,7 +474,7 @@ fn theme(ctx: &egui::Context, light: bool) {
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
             w.corner_radius = CornerRadius::same(10);
         }
-        s.spacing.item_spacing = vec2(10.0, 10.0);
+        s.spacing.item_spacing = vec2(10.0, 11.0);
         s.spacing.button_padding = vec2(14.0, 7.0);
         s.spacing.slider_width = 220.0;
     });
@@ -484,22 +484,24 @@ fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, body: impl FnOnce(&mut e
     let stroke = Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.7));
     egui::Frame::new().fill(ui.visuals().faint_bg_color).stroke(stroke).corner_radius(16).inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).size(15.0).strong());
+        ui.label(RichText::new(title).size(16.0).strong());
         if !subtitle.is_empty() {
             hint(ui, subtitle);
         }
-        ui.add_space(2.0);
+        ui.add_space(4.0);
         body(ui);
     });
-    ui.add_space(4.0);
+    ui.add_space(10.0);
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).weak());
+    let c = ui.visuals().text_color().gamma_multiply(0.62);
+    ui.label(RichText::new(text).size(12.0).color(c));
 }
 
 /// A setting: name and explanation on the left, the control on the right.
 fn row(ui: &mut egui::Ui, title: &str, desc: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 250.0).max(180.0));
